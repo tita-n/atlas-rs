@@ -27,7 +27,7 @@ tokio-util = { version = "0.7.20", features = ["codec"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 clap = { version = "4.6.10", features = ["derive"] }
 nix = { version = "0.32.0", features = ["user"] }
-futures-util = "0.3.34"
+futures-util = { version = "0.3.34", features = ["sink"] }
 bytes = "1.12.2"
 tempfile = "3.27.0"
 

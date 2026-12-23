@@ -66,4 +66,17 @@ initial schema. The initial ten tables use integer primary keys, SQLite
 `CHECK` constraints for enums/counts, and indexes on common timestamp/status
 lookups.
 
+## D010 — Daemon socket lifecycle and peer checks
+
+The daemon binds the Unix stream socket at
+`$XDG_RUNTIME_DIR/atlas/daemon.sock` with mode 0600. On startup an existing
+socket is probed: a successful connection means another daemon is live and
+binding fails; connection refusal means a stale socket is removed; regular
+files and symlinks are refused and preserved. A drop guard removes the socket
+on clean shutdown. Each accepted connection checks `SO_PEERCRED` via Tokio's
+`UnixStream::peer_cred()` and only serves peers whose UID equals the daemon's
+effective UID; others are logged and disconnected. SIGINT/SIGTERM and the
+`shutdown` request trigger the same offline transition and bounded connection
+drain.
+
 
