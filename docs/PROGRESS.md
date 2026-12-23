@@ -34,7 +34,8 @@
   - Path permissions observed: config/data/state/runtime dirs 700, `atlas.db` 600, `daemon.sock` 600.
   - `systemctl --user is-enabled atlas-daemon.service` -> `enabled`; `is-active` -> `active`; `systemd-analyze --user verify ...` exit 0.
 - Cross-UID rejection proof (`scripts/verify-peer-uid.sh`): daemon ran in a throwaway temp root whose socket/dirs were widened there only; a real client process in a user namespace as host UID 524288 (distinct from daemon UID 1000) connected and was rejected: client exit 1 `failed to read response from daemon: Connection reset by peer`, daemon log `WARN rejected socket peer from another user {"peer_uid":524288,"daemon_uid":1000}`; same-UID client ping -> `pong`; `daemon stop` removed socket. This is an executed cross-UID denial, not merely a unit test.
-- Researched current crate versions: tokio 1.55.0, tokio-util 0.7.20, rusqlite 0.44.0, serde 1.0.230, serde_json 1.0.157, toml 1.2.3+spec-1.1.0, tracing 0.1.45, tracing-subscriber 0.3.24, regex 1.13.2, thiserror 2.0.21, clap 4.6.10, nix 0.32.0.
+- Researched current crate versions: tokio 1.55.0, tokio-util 0.7.20, rusqlite 0.44.0, serde 1.0.230, serde_json 1.0.157, toml 1.2.3+spec-1.1.0, tracing 0.1.45, tracing-subscriber 0.3.24, regex 1.13.2, thiserror 2.0.21, clap 4.6.10, nix 0.32.0, reqwest 0.13.5, async-trait 0.1.92.
+- `P2-01`: added workspace member `atlas-llm` with `Provider` trait (`id`, async `complete`), `OpenAiProvider` (`POST {base_url}/chat/completions`, Bearer auth), `AnthropicProvider` (`POST {base_url}/messages`, `x-api-key` plus `anthropic-version: 2023-06-01`), shared request/response/tool types, structured `ProviderError`, base URL validation, HTTP error mapping, and Anthropic `thinking` block exclusion. Tests in `crates/atlas-llm/tests/providers.rs` (5 passed): exact OpenAI and Anthropic request headers/body/path against local mock HTTP servers, response parsing, trait-object use of both providers, and HTTP 429 mapping. Full workspace checks passed.
 
 ## Phase 1 report
 
@@ -45,7 +46,7 @@
 
 ## Next
 
-1. Phase 2: create `atlas-llm` with `Provider` trait, OpenAI-compatible and Anthropic-compatible streaming providers, tool-call fragment assembly, cancellation, timeouts, retry backoff, models.dev catalog/cache, reasoning stripping, identity injection, and fallback; mock-server proof.
+1. Phase 2: continuing `atlas-llm` — mock-server streaming, tool-call assembly, cancellation, timeouts, retries/backoff, models.dev catalog/cache, setup key flow, reasoning stripping, reasoning-only retry, identity injection, fallback; mock-server proof.
 
 ## How to run
 

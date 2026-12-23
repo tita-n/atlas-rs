@@ -100,4 +100,15 @@ kernel permits the connect attempt; the daemon must still reject it from
 `scripts/verify-peer-uid.sh` records this check and fails if the other-UID
 peer is accepted or if the rejection log is absent.
 
+## D013 — Provider abstraction
+
+All model access goes through `atlas_llm::Provider`, so callers are independent
+of which wire protocol a model uses. The trait is async and object-safe
+(`Box<dyn Provider>`). `OpenAiProvider` and `AnthropicProvider` each own a
+`reqwest::Client` and validated base URL; both accept custom base URLs so
+local or proxy endpoints work. HTTP non-success responses become structured
+`ProviderError::Api` values with provider, status, and message. Anthropic
+`thinking` blocks and unknown response fields are not folded into assistant
+text.
+
 
