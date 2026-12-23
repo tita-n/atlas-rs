@@ -37,7 +37,7 @@ until that check is actually performed.
 ## Phase 1: Foundation
 
 - [x] `P1-01` Cargo workspace exists with the foundational crates and buildable binaries.
-- [ ] `P1-02` CI workflow runs formatting, clippy, and tests.
+- [x] `P1-02` CI workflow runs formatting, clippy, and tests.
 - [x] `P1-03` Config loading and validation exists with tests.
 - [x] `P1-04` Structured logging redacts secrets with tests.
 - [x] `P1-05` SQLite opens under XDG data with permissions 0700/0600 and runs versioned migrations.
