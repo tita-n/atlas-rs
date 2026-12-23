@@ -1,6 +1,8 @@
 //! Separates inline provider reasoning blocks from visible answer text.
 
-use crate::types::StreamEvent;
+use crate::error::ProviderError;
+use crate::provider::ProviderStream;
+use crate::types::{CompletionResponse, StreamEvent};
 
 const REASONING_TAG_BODIES: [&str; 18] = [
     "think",
@@ -431,4 +433,70 @@ pub(crate) fn split_inline_reasoning(text: &str) -> (String, String) {
     let mut filter = ReasoningFilter::new();
     let visible = accumulate_visible(text, &mut filter);
     (visible, filter.reasoning().to_owned())
+}
+
+pub(crate) fn require_completion_answer(
+    provider: &'static str,
+    response: CompletionResponse,
+) -> Result<CompletionResponse, ProviderError> {
+    if response.tool_calls.is_empty()
+        && response.content.trim().is_empty()
+        && !response.reasoning.trim().is_empty()
+    {
+        return Err(ProviderError::ReasoningOnly { provider });
+    }
+    Ok(response)
+}
+
+pub(crate) fn require_stream_answer(
+    provider: &'static str,
+    mut stream: ProviderStream,
+) -> ProviderStream {
+    let wrapped = async_stream::stream! {
+        let mut has_answer = false;
+        let mut has_reasoning = false;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(StreamEvent::TextDelta(text)) => {
+                    if !text.trim().is_empty() {
+                        has_answer = true;
+                    }
+                    yield Ok(StreamEvent::TextDelta(text));
+                }
+                Ok(StreamEvent::ReasoningDelta(text)) => {
+                    if !text.trim().is_empty() {
+                        has_reasoning = true;
+                    }
+                    yield Ok(StreamEvent::ReasoningDelta(text));
+                }
+                Ok(StreamEvent::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    arguments_delta,
+                }) => {
+                    has_answer = true;
+                    yield Ok(StreamEvent::ToolCallDelta {
+                        index,
+                        id,
+                        name,
+                        arguments_delta,
+                    });
+                }
+                Ok(StreamEvent::Done { finish_reason }) => {
+                    if !has_answer && has_reasoning {
+                        yield Err(ProviderError::ReasoningOnly { provider });
+                        return;
+                    }
+                    yield Ok(StreamEvent::Done { finish_reason });
+                    return;
+                }
+                Err(error) => {
+                    yield Err(error);
+                    return;
+                }
+            }
+        }
+    };
+    ProviderStream::new(wrapped)
 }

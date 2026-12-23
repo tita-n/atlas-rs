@@ -22,6 +22,8 @@ pub enum ProviderError {
         provider: &'static str,
         message: String,
     },
+    #[error("{provider} returned only reasoning and no visible answer")]
+    ReasoningOnly { provider: &'static str },
     #[error("stream ended before completion")]
     IncompleteStream,
     #[error("invalid tool call arguments: {message}")]

@@ -13,7 +13,10 @@ use crate::provider::{
     api_error_message, build_http_client, normalize_base_url, Provider, ProviderStream,
     DEFAULT_REQUEST_TIMEOUT,
 };
-use crate::reasoning::{extend_stream_events, split_inline_reasoning, ReasoningFilter};
+use crate::reasoning::{
+    extend_stream_events, require_completion_answer, require_stream_answer, split_inline_reasoning,
+    ReasoningFilter,
+};
 use crate::sse::{SseDecoder, SseEvent};
 use crate::types::{
     parse_anthropic_finish_reason, CompletionRequest, CompletionResponse, Role, StreamEvent,
@@ -281,7 +284,10 @@ impl Provider for AnthropicProvider {
                 });
             }
         };
-        Ok(ProviderStream::new(stream))
+        Ok(require_stream_answer(
+            "anthropic",
+            ProviderStream::new(stream),
+        ))
     }
 }
 
@@ -343,12 +349,15 @@ fn parse_anthropic_response(text: &str) -> Result<CompletionResponse, ProviderEr
     }
     let (content, inline_reasoning) = split_inline_reasoning(&raw_content);
     reasoning.push_str(&inline_reasoning);
-    Ok(CompletionResponse {
-        content,
-        reasoning,
-        tool_calls,
-        finish_reason: parse_anthropic_finish_reason(response.stop_reason.as_deref()),
-    })
+    require_completion_answer(
+        "anthropic",
+        CompletionResponse {
+            content,
+            reasoning,
+            tool_calls,
+            finish_reason: parse_anthropic_finish_reason(response.stop_reason.as_deref()),
+        },
+    )
 }
 
 #[derive(Debug, Deserialize)]

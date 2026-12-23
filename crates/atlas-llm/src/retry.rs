@@ -1,5 +1,6 @@
 //! Retry wrapper with bounded exponential backoff.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -7,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::ProviderError;
 use crate::provider::{Provider, ProviderStream};
-use crate::types::{CompletionRequest, CompletionResponse};
+use crate::types::{CompletionRequest, CompletionResponse, StreamEvent};
 
 const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(10);
@@ -49,13 +50,16 @@ impl RetryPolicy {
 /// Wraps another provider with retries for transient failures.
 #[derive(Debug)]
 pub struct RetryingProvider<P> {
-    inner: P,
+    inner: Arc<P>,
     policy: RetryPolicy,
 }
 
-impl<P: Provider> RetryingProvider<P> {
+impl<P: Provider + 'static> RetryingProvider<P> {
     pub fn new(inner: P, policy: RetryPolicy) -> Self {
-        Self { inner, policy }
+        Self {
+            inner: Arc::new(inner),
+            policy,
+        }
     }
 }
 
@@ -64,7 +68,9 @@ fn is_retryable(error: &ProviderError) -> bool {
         ProviderError::Api { status, .. } => {
             *status == 408 || *status == 429 || (500..=599).contains(status)
         }
-        ProviderError::Http(_) | ProviderError::Timeout { .. } => true,
+        ProviderError::Http(_)
+        | ProviderError::Timeout { .. }
+        | ProviderError::ReasoningOnly { .. } => true,
         _ => false,
     }
 }
@@ -81,7 +87,7 @@ async fn wait_or_cancel(delay: Duration, cancel: &CancellationToken) -> Result<(
 }
 
 #[async_trait]
-impl<P: Provider> Provider for RetryingProvider<P> {
+impl<P: Provider + 'static> Provider for RetryingProvider<P> {
     fn id(&self) -> &'static str {
         self.inner.id()
     }
@@ -118,25 +124,139 @@ impl<P: Provider> Provider for RetryingProvider<P> {
         request: CompletionRequest,
         cancel: CancellationToken,
     ) -> Result<ProviderStream, ProviderError> {
-        let mut attempt = 0_u32;
-        loop {
+        let mut attempts = 0_u32;
+        let initial_stream = loop {
             if cancel.is_cancelled() {
                 return Err(ProviderError::Cancelled);
             }
+            attempts += 1;
             match self
                 .inner
                 .stream_with_cancel(request.clone(), cancel.clone())
                 .await
             {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => break stream,
                 Err(error) => {
-                    attempt += 1;
-                    if attempt >= self.policy.max_attempts || !is_retryable(&error) {
+                    if attempts >= self.policy.max_attempts || !is_retryable(&error) {
                         return Err(error);
                     }
-                    wait_or_cancel(self.policy.delay_after(attempt - 1), &cancel).await?;
+                    wait_or_cancel(self.policy.delay_after(attempts - 1), &cancel).await?;
                 }
             }
-        }
+        };
+
+        let inner = Arc::clone(&self.inner);
+        let policy = self.policy.clone();
+        let retry_cancel = cancel.clone();
+        let retry_request = request;
+        let stream = async_stream::stream! {
+            let mut current = initial_stream;
+            let mut attempts = attempts;
+            loop {
+                let mut pending: Vec<StreamEvent> = Vec::new();
+                let mut answered = false;
+                let mut retry_reasoning_only = false;
+
+                while let Some(item) = current.next().await {
+                    match item {
+                        Ok(StreamEvent::ReasoningDelta(delta)) => {
+                            if answered {
+                                yield Ok(StreamEvent::ReasoningDelta(delta));
+                            } else {
+                                pending.push(StreamEvent::ReasoningDelta(delta));
+                            }
+                        }
+                        Ok(StreamEvent::TextDelta(delta)) => {
+                            if answered {
+                                yield Ok(StreamEvent::TextDelta(delta));
+                            } else if delta.trim().is_empty() {
+                                pending.push(StreamEvent::TextDelta(delta));
+                            } else {
+                                answered = true;
+                                let buffered = std::mem::take(&mut pending);
+                                for event in buffered {
+                                    yield Ok(event);
+                                }
+                                yield Ok(StreamEvent::TextDelta(delta));
+                            }
+                        }
+                        Ok(event @ StreamEvent::ToolCallDelta { .. }) => {
+                            if answered {
+                                yield Ok(event);
+                            } else {
+                                answered = true;
+                                let buffered = std::mem::take(&mut pending);
+                                for buffered_event in buffered {
+                                    yield Ok(buffered_event);
+                                }
+                                yield Ok(event);
+                            }
+                        }
+                        Ok(StreamEvent::Done { finish_reason }) => {
+                            let buffered = std::mem::take(&mut pending);
+                            for event in buffered {
+                                yield Ok(event);
+                            }
+                            yield Ok(StreamEvent::Done { finish_reason });
+                            return;
+                        }
+                        Err(ProviderError::ReasoningOnly { .. }) => {
+                            retry_reasoning_only = true;
+                            break;
+                        }
+                        Err(error) => {
+                            yield Err(error);
+                            return;
+                        }
+                    }
+                }
+
+                if !retry_reasoning_only {
+                    yield Err(ProviderError::IncompleteStream);
+                    return;
+                }
+
+                if attempts >= policy.max_attempts {
+                    let provider = inner.id();
+                    yield Err(ProviderError::ReasoningOnly { provider });
+                    return;
+                }
+
+                let delay = policy.delay_after(attempts - 1);
+                if let Err(error) = wait_or_cancel(delay, &retry_cancel).await {
+                    yield Err(error);
+                    return;
+                }
+
+                loop {
+                    if retry_cancel.is_cancelled() {
+                        yield Err(ProviderError::Cancelled);
+                        return;
+                    }
+                    attempts += 1;
+                    match inner
+                        .stream_with_cancel(retry_request.clone(), retry_cancel.clone())
+                        .await
+                    {
+                        Ok(stream) => {
+                            current = stream;
+                            break;
+                        }
+                        Err(error) => {
+                            if attempts >= policy.max_attempts || !is_retryable(&error) {
+                                yield Err(error);
+                                return;
+                            }
+                            let delay = policy.delay_after(attempts - 1);
+                            if let Err(error) = wait_or_cancel(delay, &retry_cancel).await {
+                                yield Err(error);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        Ok(ProviderStream::new(stream))
     }
 }

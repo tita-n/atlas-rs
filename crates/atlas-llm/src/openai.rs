@@ -13,7 +13,10 @@ use crate::provider::{
     api_error_message, build_http_client, normalize_base_url, Provider, ProviderStream,
     DEFAULT_REQUEST_TIMEOUT,
 };
-use crate::reasoning::{extend_stream_events, split_inline_reasoning, ReasoningFilter};
+use crate::reasoning::{
+    extend_stream_events, require_completion_answer, require_stream_answer, split_inline_reasoning,
+    ReasoningFilter,
+};
 use crate::sse::{SseDecoder, SseEvent};
 use crate::types::{
     parse_openai_finish_reason, CompletionRequest, CompletionResponse, StreamEvent, ToolCall,
@@ -271,7 +274,7 @@ impl Provider for OpenAiProvider {
                 });
             }
         };
-        Ok(ProviderStream::new(stream))
+        Ok(require_stream_answer("openai", ProviderStream::new(stream)))
     }
 }
 
@@ -357,12 +360,15 @@ fn parse_openai_response(text: &str) -> Result<CompletionResponse, ProviderError
         reasoning.push_str(&field);
     }
     reasoning.push_str(&inline_reasoning);
-    Ok(CompletionResponse {
-        content,
-        reasoning,
-        tool_calls,
-        finish_reason: parse_openai_finish_reason(choice.finish_reason.as_deref()),
-    })
+    require_completion_answer(
+        "openai",
+        CompletionResponse {
+            content,
+            reasoning,
+            tool_calls,
+            finish_reason: parse_openai_finish_reason(choice.finish_reason.as_deref()),
+        },
+    )
 }
 
 #[derive(Debug, Deserialize)]

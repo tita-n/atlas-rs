@@ -192,3 +192,15 @@ chunks) are removed by `ReasoningFilter`; its state machine is chunk-size
 independent, preserves unrelated HTML-like tags and fenced code blocks, and
 captures stripped content in `reasoning`. Callers must never display or speak
 the reasoning lane.
+
+## D022 — Reasoning-only replies
+
+Raw providers surface a reasoning-only reply as
+`ProviderError::ReasoningOnly { provider }` only when there are no tool calls,
+visible content is empty or whitespace, and reasoning is non-empty. This
+prevents a reasoning-only generation from ever being returned as a successful
+answer. `RetryingProvider` retries this error under the existing bounded
+backoff and cancellation policy; for streams it withholds buffered reasoning
+and whitespace until real visible text or a tool-call delta arrives, discards
+those events if the attempt ends reasoning-only, then retries transparently and
+forwards only the successful attempt's events.
