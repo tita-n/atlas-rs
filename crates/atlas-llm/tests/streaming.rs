@@ -171,6 +171,9 @@ async fn openai_stream_yields_split_text_deltas_and_done() {
     for event in events {
         match event {
             StreamEvent::TextDelta(delta) => text.push_str(&delta),
+            StreamEvent::ReasoningDelta(_) => {
+                panic!("text-only stream must not emit reasoning deltas")
+            }
             StreamEvent::Done { finish_reason } => done = Some(finish_reason),
             StreamEvent::ToolCallDelta { .. } => {
                 panic!("text-only stream must not emit tool call deltas")
@@ -214,10 +217,12 @@ async fn anthropic_stream_yields_split_text_deltas_and_done() {
     let events = collect_events(&mut stream).await;
 
     let mut text = String::new();
+    let mut reasoning = String::new();
     let mut done = None;
     for event in events {
         match event {
             StreamEvent::TextDelta(delta) => text.push_str(&delta),
+            StreamEvent::ReasoningDelta(delta) => reasoning.push_str(&delta),
             StreamEvent::Done { finish_reason } => done = Some(finish_reason),
             StreamEvent::ToolCallDelta { .. } => {
                 panic!("text-only stream must not emit tool call deltas")
@@ -225,6 +230,7 @@ async fn anthropic_stream_yields_split_text_deltas_and_done() {
         }
     }
     assert_eq!(text, "Hello");
+    assert_eq!(reasoning, "hidden");
     assert_eq!(done, Some(FinishReason::Stop));
 
     let captured = capture

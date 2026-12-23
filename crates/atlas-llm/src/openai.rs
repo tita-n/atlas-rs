@@ -13,6 +13,7 @@ use crate::provider::{
     api_error_message, build_http_client, normalize_base_url, Provider, ProviderStream,
     DEFAULT_REQUEST_TIMEOUT,
 };
+use crate::reasoning::{extend_stream_events, split_inline_reasoning, ReasoningFilter};
 use crate::sse::{SseDecoder, SseEvent};
 use crate::types::{
     parse_openai_finish_reason, CompletionRequest, CompletionResponse, StreamEvent, ToolCall,
@@ -165,6 +166,7 @@ impl Provider for OpenAiProvider {
         let stream_cancel = cancel.clone();
         let stream = async_stream::stream! {
             let mut decoder = SseDecoder::new();
+            let mut reasoning_filter = ReasoningFilter::new();
             let mut finish_reason = None;
             let mut saw_done = false;
             let mut bytes = byte_stream;
@@ -188,7 +190,12 @@ impl Provider for OpenAiProvider {
                 match chunk {
                     Ok(chunk) => match decoder.feed(&chunk) {
                         Ok(events) => {
-                            match process_openai_events(events, &mut finish_reason, &mut saw_done) {
+                            match process_openai_events(
+                                events,
+                                &mut finish_reason,
+                                &mut saw_done,
+                                &mut reasoning_filter,
+                            ) {
                                 Ok(out) => {
                                     for event in out {
                                         yield Ok(event);
@@ -221,7 +228,12 @@ impl Provider for OpenAiProvider {
             if !saw_done {
                 match decoder.finish() {
                     Ok(events) => {
-                        match process_openai_events(events, &mut finish_reason, &mut saw_done) {
+                        match process_openai_events(
+                            events,
+                            &mut finish_reason,
+                            &mut saw_done,
+                            &mut reasoning_filter,
+                        ) {
                             Ok(out) => {
                                 for event in out {
                                     yield Ok(event);
@@ -244,6 +256,11 @@ impl Provider for OpenAiProvider {
             }
 
             if saw_done {
+                let mut tail = Vec::new();
+                extend_stream_events(&mut tail, reasoning_filter.finish());
+                for event in tail {
+                    yield Ok(event);
+                }
                 yield Ok(StreamEvent::Done {
                     finish_reason: parse_openai_finish_reason(finish_reason.as_deref()),
                 });
@@ -275,6 +292,10 @@ struct OpenAiChoice {
 struct OpenAiMessage {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
     #[serde(default)]
     tool_calls: Vec<OpenAiToolCall>,
 }
@@ -326,8 +347,19 @@ fn parse_openai_response(text: &str) -> Result<CompletionResponse, ProviderError
             arguments,
         });
     }
+    let (content, inline_reasoning) =
+        split_inline_reasoning(&choice.message.content.unwrap_or_default());
+    let mut reasoning = String::new();
+    for field in [choice.message.reasoning_content, choice.message.reasoning]
+        .into_iter()
+        .flatten()
+    {
+        reasoning.push_str(&field);
+    }
+    reasoning.push_str(&inline_reasoning);
     Ok(CompletionResponse {
-        content: choice.message.content.unwrap_or_default(),
+        content,
+        reasoning,
         tool_calls,
         finish_reason: parse_openai_finish_reason(choice.finish_reason.as_deref()),
     })
@@ -351,6 +383,10 @@ struct OpenAiStreamChoice {
 struct OpenAiStreamDelta {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
     #[serde(default)]
     tool_calls: Vec<OpenAiStreamToolCall>,
 }
@@ -381,6 +417,7 @@ enum OpenAiStreamAction {
 fn decode_openai_event(
     event: &SseEvent,
     finish_reason: &mut Option<String>,
+    reasoning_filter: &mut ReasoningFilter,
 ) -> Result<OpenAiStreamAction, ProviderError> {
     if event.data.trim() == "[DONE]" {
         return Ok(OpenAiStreamAction::Done);
@@ -396,13 +433,22 @@ fn decode_openai_event(
     if let Some(reason) = choice.finish_reason {
         *finish_reason = Some(reason);
     }
+    let OpenAiStreamDelta {
+        content,
+        reasoning_content,
+        reasoning,
+        tool_calls,
+    } = choice.delta;
     let mut events = Vec::new();
-    if let Some(text) = choice.delta.content {
-        if !text.is_empty() {
-            events.push(StreamEvent::TextDelta(text));
+    if let Some(text) = content {
+        extend_stream_events(&mut events, reasoning_filter.push(&text));
+    }
+    for field in [reasoning_content, reasoning].into_iter().flatten() {
+        if !field.is_empty() {
+            events.push(StreamEvent::ReasoningDelta(field));
         }
     }
-    for call in choice.delta.tool_calls {
+    for call in tool_calls {
         let id = call.id.filter(|value| !value.is_empty());
         let (name, arguments_delta) = match call.function {
             Some(function) => (
@@ -427,10 +473,11 @@ fn process_openai_events(
     events: Vec<SseEvent>,
     finish_reason: &mut Option<String>,
     saw_done: &mut bool,
+    reasoning_filter: &mut ReasoningFilter,
 ) -> Result<Vec<StreamEvent>, ProviderError> {
     let mut out = Vec::new();
     for event in events {
-        match decode_openai_event(&event, finish_reason)? {
+        match decode_openai_event(&event, finish_reason, reasoning_filter)? {
             OpenAiStreamAction::Events(events) => out.extend(events),
             OpenAiStreamAction::Done => {
                 *saw_done = true;

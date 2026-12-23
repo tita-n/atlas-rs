@@ -84,6 +84,7 @@ pub enum FinishReason {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompletionResponse {
     pub content: String,
+    pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
     pub finish_reason: FinishReason,
 }
@@ -91,6 +92,7 @@ pub struct CompletionResponse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
     TextDelta(String),
+    ReasoningDelta(String),
     ToolCallDelta {
         index: usize,
         id: Option<String>,

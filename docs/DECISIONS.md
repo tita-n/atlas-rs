@@ -180,3 +180,15 @@ prefixed `sk-ant-` infer Anthropic and all others default to OpenAI.
 `--base-url` permits self-hosted or proxy endpoints, validated as http/https
 with a host and no query or fragment. Existing logging/protocol settings are
 preserved when setup updates the file.
+
+## D021 — Reasoning separation
+
+Every response has two lanes: visible `content`/`TextDelta` and internal
+`reasoning`/`ReasoningDelta`. OpenAI separate reasoning fields and Anthropic
+thinking blocks/deltas map to the reasoning lane. Inline reasoning tags in
+visible text (the `think` family, including casing, whitespace, namespace
+variants, nested/unclosed blocks, lone closing tags, and tags split across
+chunks) are removed by `ReasoningFilter`; its state machine is chunk-size
+independent, preserves unrelated HTML-like tags and fenced code blocks, and
+captures stripped content in `reasoning`. Callers must never display or speak
+the reasoning lane.

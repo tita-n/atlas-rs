@@ -6,6 +6,7 @@ mod catalog;
 mod error;
 mod openai;
 mod provider;
+mod reasoning;
 mod retry;
 mod sse;
 mod types;
@@ -19,6 +20,7 @@ pub use catalog::{
 pub use error::ProviderError;
 pub use openai::{OpenAiProvider, OPENAI_DEFAULT_BASE_URL};
 pub use provider::{Provider, ProviderStream, DEFAULT_REQUEST_TIMEOUT};
+pub use reasoning::{ReasoningDelta, ReasoningFilter, ReasoningLane};
 pub use retry::{RetryPolicy, RetryingProvider};
 pub use tokio_util::sync::CancellationToken;
 pub use types::{

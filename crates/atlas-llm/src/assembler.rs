@@ -16,6 +16,7 @@ struct PartialToolCall {
 #[derive(Debug, Default)]
 pub struct StreamAssembler {
     content: String,
+    reasoning: String,
     tool_calls: BTreeMap<usize, PartialToolCall>,
     finish_reason: Option<FinishReason>,
     done: bool,
@@ -29,6 +30,7 @@ impl StreamAssembler {
     pub fn push(&mut self, event: StreamEvent) {
         match event {
             StreamEvent::TextDelta(text) => self.content.push_str(&text),
+            StreamEvent::ReasoningDelta(text) => self.reasoning.push_str(&text),
             StreamEvent::ToolCallDelta {
                 index,
                 id,
@@ -77,6 +79,7 @@ impl StreamAssembler {
         }
         Ok(CompletionResponse {
             content: self.content,
+            reasoning: self.reasoning,
             tool_calls,
             finish_reason,
         })

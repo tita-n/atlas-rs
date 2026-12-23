@@ -13,6 +13,7 @@ use crate::provider::{
     api_error_message, build_http_client, normalize_base_url, Provider, ProviderStream,
     DEFAULT_REQUEST_TIMEOUT,
 };
+use crate::reasoning::{extend_stream_events, split_inline_reasoning, ReasoningFilter};
 use crate::sse::{SseDecoder, SseEvent};
 use crate::types::{
     parse_anthropic_finish_reason, CompletionRequest, CompletionResponse, Role, StreamEvent,
@@ -175,6 +176,7 @@ impl Provider for AnthropicProvider {
         let stream_cancel = cancel.clone();
         let stream = async_stream::stream! {
             let mut decoder = SseDecoder::new();
+            let mut reasoning_filter = ReasoningFilter::new();
             let mut finish_reason = None;
             let mut saw_done = false;
             let mut bytes = byte_stream;
@@ -198,7 +200,12 @@ impl Provider for AnthropicProvider {
                 match chunk {
                     Ok(chunk) => match decoder.feed(&chunk) {
                         Ok(events) => {
-                            match process_anthropic_events(events, &mut finish_reason, &mut saw_done) {
+                            match process_anthropic_events(
+                                events,
+                                &mut finish_reason,
+                                &mut saw_done,
+                                &mut reasoning_filter,
+                            ) {
                                 Ok(out) => {
                                     for event in out {
                                         yield Ok(event);
@@ -231,7 +238,12 @@ impl Provider for AnthropicProvider {
             if !saw_done {
                 match decoder.finish() {
                     Ok(events) => {
-                        match process_anthropic_events(events, &mut finish_reason, &mut saw_done) {
+                        match process_anthropic_events(
+                            events,
+                            &mut finish_reason,
+                            &mut saw_done,
+                            &mut reasoning_filter,
+                        ) {
                             Ok(out) => {
                                 for event in out {
                                     yield Ok(event);
@@ -254,6 +266,11 @@ impl Provider for AnthropicProvider {
             }
 
             if saw_done {
+                let mut tail = Vec::new();
+                extend_stream_events(&mut tail, reasoning_filter.finish());
+                for event in tail {
+                    yield Ok(event);
+                }
                 yield Ok(StreamEvent::Done {
                     finish_reason: parse_anthropic_finish_reason(finish_reason.as_deref()),
                 });
@@ -282,7 +299,10 @@ enum AnthropicBlock {
     Text {
         text: String,
     },
-    Thinking,
+    Thinking {
+        #[serde(default)]
+        thinking: String,
+    },
     ToolUse {
         id: String,
         name: String,
@@ -299,12 +319,14 @@ fn parse_anthropic_response(text: &str) -> Result<CompletionResponse, ProviderEr
             provider: "anthropic",
             message: error.to_string(),
         })?;
-    let mut content = String::new();
+    let mut raw_content = String::new();
+    let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
     for block in response.content {
         match block {
-            AnthropicBlock::Text { text } => content.push_str(&text),
-            AnthropicBlock::Thinking | AnthropicBlock::Other => {}
+            AnthropicBlock::Text { text } => raw_content.push_str(&text),
+            AnthropicBlock::Thinking { thinking } => reasoning.push_str(&thinking),
+            AnthropicBlock::Other => {}
             AnthropicBlock::ToolUse { id, name, input } => {
                 let arguments = if input.is_null() {
                     serde_json::Value::Object(serde_json::Map::new())
@@ -319,8 +341,11 @@ fn parse_anthropic_response(text: &str) -> Result<CompletionResponse, ProviderEr
             }
         }
     }
+    let (content, inline_reasoning) = split_inline_reasoning(&raw_content);
+    reasoning.push_str(&inline_reasoning);
     Ok(CompletionResponse {
         content,
+        reasoning,
         tool_calls,
         finish_reason: parse_anthropic_finish_reason(response.stop_reason.as_deref()),
     })
@@ -347,6 +372,8 @@ struct AnthropicStreamDelta {
     #[serde(default)]
     text: Option<String>,
     #[serde(default)]
+    thinking: Option<String>,
+    #[serde(default)]
     partial_json: Option<String>,
     #[serde(default)]
     stop_reason: Option<String>,
@@ -356,6 +383,10 @@ struct AnthropicStreamDelta {
 struct AnthropicStreamContentBlock {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    thinking: Option<String>,
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
@@ -378,6 +409,7 @@ enum AnthropicStreamAction {
 fn decode_anthropic_event(
     event: &SseEvent,
     finish_reason: &mut Option<String>,
+    reasoning_filter: &mut ReasoningFilter,
 ) -> Result<AnthropicStreamAction, ProviderError> {
     let envelope: AnthropicStreamEnvelope =
         serde_json::from_str(&event.data).map_err(|error| ProviderError::Stream {
@@ -422,6 +454,14 @@ fn decode_anthropic_event(
                         name,
                         arguments_delta,
                     });
+                } else if block.kind == "thinking" {
+                    if let Some(thinking) = block.thinking.filter(|value| !value.is_empty()) {
+                        events.push(StreamEvent::ReasoningDelta(thinking));
+                    }
+                } else if block.kind == "text" {
+                    if let Some(text) = block.text.filter(|value| !value.is_empty()) {
+                        extend_stream_events(&mut events, reasoning_filter.push(&text));
+                    }
                 }
             }
             Ok(AnthropicStreamAction::Events(events))
@@ -433,9 +473,17 @@ fn decode_anthropic_event(
             match delta.kind.as_deref() {
                 Some("text_delta") => match delta.text {
                     Some(text) if !text.is_empty() => {
-                        Ok(AnthropicStreamAction::Events(vec![StreamEvent::TextDelta(
-                            text,
-                        )]))
+                        let mut events = Vec::new();
+                        extend_stream_events(&mut events, reasoning_filter.push(&text));
+                        Ok(AnthropicStreamAction::Events(events))
+                    }
+                    _ => Ok(AnthropicStreamAction::Events(Vec::new())),
+                },
+                Some("thinking_delta") => match delta.thinking {
+                    Some(thinking) if !thinking.is_empty() => {
+                        Ok(AnthropicStreamAction::Events(vec![
+                            StreamEvent::ReasoningDelta(thinking),
+                        ]))
                     }
                     _ => Ok(AnthropicStreamAction::Events(Vec::new())),
                 },
@@ -472,10 +520,11 @@ fn process_anthropic_events(
     events: Vec<SseEvent>,
     finish_reason: &mut Option<String>,
     saw_done: &mut bool,
+    reasoning_filter: &mut ReasoningFilter,
 ) -> Result<Vec<StreamEvent>, ProviderError> {
     let mut out = Vec::new();
     for event in events {
-        match decode_anthropic_event(&event, finish_reason)? {
+        match decode_anthropic_event(&event, finish_reason, reasoning_filter)? {
             AnthropicStreamAction::Events(events) => out.extend(events),
             AnthropicStreamAction::Done => {
                 *saw_done = true;
