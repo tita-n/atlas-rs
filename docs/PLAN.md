@@ -7,8 +7,8 @@ until that check is actually performed.
 
 ## 0.1 Working rules
 
-- [ ] `RULE-01` Save this specification as `docs/SPEC.md`; create `PLAN.md`, `PROGRESS.md`, and `DECISIONS.md`.
-- [ ] `RULE-02` At the start of every session, read SPEC, PLAN, and PROGRESS before touching code.
+- [x] `RULE-01` Save this specification as `docs/SPEC.md`; create `PLAN.md`, `PROGRESS.md`, and `DECISIONS.md`.
+- [x] `RULE-02` At the start of every session, read SPEC, PLAN, and PROGRESS before touching code.
 - [ ] `RULE-03` Work one checkbox at a time: read related code, write a failing test, implement, run checks, commit, push, tick it, update PROGRESS.
 - [ ] `RULE-04` After every task, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` must pass.
 - [ ] `RULE-05` Never claim something works without the command and real output; write "not verified" when not run.
