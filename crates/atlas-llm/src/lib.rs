@@ -4,12 +4,14 @@ mod anthropic;
 mod error;
 mod openai;
 mod provider;
+mod sse;
 mod types;
 
 pub use anthropic::{AnthropicProvider, ANTHROPIC_DEFAULT_BASE_URL, ANTHROPIC_VERSION};
 pub use error::ProviderError;
 pub use openai::{OpenAiProvider, OPENAI_DEFAULT_BASE_URL};
-pub use provider::Provider;
+pub use provider::{Provider, ProviderStream};
 pub use types::{
-    CompletionRequest, CompletionResponse, FinishReason, Message, Role, ToolCall, ToolDefinition,
+    CompletionRequest, CompletionResponse, FinishReason, Message, Role, StreamEvent, ToolCall,
+    ToolDefinition,
 };

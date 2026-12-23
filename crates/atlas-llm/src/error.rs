@@ -17,4 +17,9 @@ pub enum ProviderError {
         provider: &'static str,
         message: String,
     },
+    #[error("{provider} stream failed: {message}")]
+    Stream {
+        provider: &'static str,
+        message: String,
+    },
 }

@@ -52,7 +52,7 @@ until that check is actually performed.
 ## Phase 2: Models
 
 - [x] `P2-01` One `Provider` trait with OpenAI-compatible and Anthropic-compatible implementations.
-- [ ] `P2-02` Streaming support in both providers.
+- [x] `P2-02` Streaming support in both providers.
 - [ ] `P2-03` Tool calls assembled from streamed fragments.
 - [ ] `P2-04` Cancellation support for in-flight requests.
 - [ ] `P2-05` Request timeouts.

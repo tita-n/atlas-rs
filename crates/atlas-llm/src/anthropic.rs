@@ -1,13 +1,18 @@
 //! Anthropic-compatible messages provider.
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::error::ProviderError;
-use crate::provider::{api_error_message, build_http_client, normalize_base_url, Provider};
+use crate::provider::{
+    api_error_message, build_http_client, normalize_base_url, Provider, ProviderStream,
+};
+use crate::sse::{SseDecoder, SseEvent};
 use crate::types::{
-    parse_anthropic_finish_reason, CompletionRequest, CompletionResponse, Role, ToolCall,
+    parse_anthropic_finish_reason, CompletionRequest, CompletionResponse, Role, StreamEvent,
+    ToolCall,
 };
 
 pub const ANTHROPIC_DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
@@ -37,7 +42,7 @@ impl AnthropicProvider {
         Self::new(ANTHROPIC_DEFAULT_BASE_URL, api_key)
     }
 
-    fn request_body(request: &CompletionRequest) -> serde_json::Value {
+    fn request_body(request: &CompletionRequest, streaming: bool) -> serde_json::Value {
         let mut system_parts = Vec::new();
         let mut messages = Vec::new();
         for message in &request.messages {
@@ -77,7 +82,39 @@ impl AnthropicProvider {
                 .collect();
             body["tools"] = json!(tools);
         }
+        if streaming {
+            body["stream"] = json!(true);
+        }
         body
+    }
+
+    async fn send(
+        &self,
+        request: &CompletionRequest,
+        streaming: bool,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let url = format!("{}/messages", self.base_url);
+        let body = Self::request_body(request, streaming);
+        let mut builder = self
+            .client
+            .post(url)
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .json(&body);
+        if streaming {
+            builder = builder.header("accept", "text/event-stream");
+        }
+        let response = builder.send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await?;
+            return Err(ProviderError::Api {
+                provider: "anthropic",
+                status: status.as_u16(),
+                message: api_error_message(&text),
+            });
+        }
+        Ok(response)
     }
 }
 
@@ -91,28 +128,91 @@ impl Provider for AnthropicProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        let url = format!("{}/messages", self.base_url);
-        let body = Self::request_body(&request);
-        let response = self
-            .client
-            .post(url)
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .json(&body)
-            .send()
-            .await?;
-
-        let status = response.status();
+        let response = self.send(&request, false).await?;
         let text = response.text().await?;
-        if !status.is_success() {
-            return Err(ProviderError::Api {
-                provider: "anthropic",
-                status: status.as_u16(),
-                message: api_error_message(&text),
-            });
-        }
-
         parse_anthropic_response(&text)
+    }
+
+    async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
+        let response = self.send(&request, true).await?;
+        let byte_stream = response.bytes_stream();
+        let stream = async_stream::stream! {
+            let mut decoder = SseDecoder::new();
+            let mut finish_reason = None;
+            let mut saw_done = false;
+            let mut bytes = byte_stream;
+
+            while let Some(chunk) = bytes.next().await {
+                match chunk {
+                    Ok(chunk) => match decoder.feed(&chunk) {
+                        Ok(events) => {
+                            match process_anthropic_events(events, &mut finish_reason, &mut saw_done) {
+                                Ok(out) => {
+                                    for event in out {
+                                        yield Ok(event);
+                                    }
+                                    if saw_done {
+                                        break;
+                                    }
+                                }
+                                Err(error) => {
+                                    yield Err(error);
+                                    return;
+                                }
+                            }
+                        }
+                        Err(message) => {
+                            yield Err(ProviderError::Stream {
+                                provider: "anthropic",
+                                message,
+                            });
+                            return;
+                        }
+                    },
+                    Err(error) => {
+                        yield Err(ProviderError::Http(error));
+                        return;
+                    }
+                }
+            }
+
+            if !saw_done {
+                match decoder.finish() {
+                    Ok(events) => {
+                        match process_anthropic_events(events, &mut finish_reason, &mut saw_done) {
+                            Ok(out) => {
+                                for event in out {
+                                    yield Ok(event);
+                                }
+                            }
+                            Err(error) => {
+                                yield Err(error);
+                                return;
+                            }
+                        }
+                    }
+                    Err(message) => {
+                        yield Err(ProviderError::Stream {
+                            provider: "anthropic",
+                            message,
+                        });
+                        return;
+                    }
+                }
+            }
+
+            if saw_done {
+                yield Ok(StreamEvent::Done {
+                    finish_reason: parse_anthropic_finish_reason(finish_reason.as_deref()),
+                });
+            } else {
+                yield Err(ProviderError::Stream {
+                    provider: "anthropic",
+                    message: "stream ended before completion marker".to_owned(),
+                });
+            }
+        };
+        Ok(ProviderStream::new(stream))
     }
 }
 
@@ -172,4 +272,100 @@ fn parse_anthropic_response(text: &str) -> Result<CompletionResponse, ProviderEr
         tool_calls,
         finish_reason: parse_anthropic_finish_reason(response.stop_reason.as_deref()),
     })
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicStreamEnvelope {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    delta: Option<AnthropicStreamDelta>,
+    #[serde(default)]
+    error: Option<AnthropicStreamError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicStreamDelta {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    stop_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicStreamError {
+    #[serde(default)]
+    message: Option<String>,
+}
+
+enum AnthropicStreamAction {
+    None,
+    Text(String),
+    Done,
+}
+
+fn decode_anthropic_event(
+    event: &SseEvent,
+    finish_reason: &mut Option<String>,
+) -> Result<AnthropicStreamAction, ProviderError> {
+    let envelope: AnthropicStreamEnvelope =
+        serde_json::from_str(&event.data).map_err(|error| ProviderError::Stream {
+            provider: "anthropic",
+            message: format!("invalid SSE JSON: {error}"),
+        })?;
+    if event.event.as_deref() == Some("error") || envelope.kind == "error" {
+        let message = envelope
+            .error
+            .and_then(|error| error.message)
+            .unwrap_or_else(|| "unknown stream error".to_owned());
+        return Err(ProviderError::Stream {
+            provider: "anthropic",
+            message,
+        });
+    }
+    match envelope.kind.as_str() {
+        "content_block_delta" => {
+            let Some(delta) = envelope.delta else {
+                return Ok(AnthropicStreamAction::None);
+            };
+            if delta.kind.as_deref() == Some("text_delta") {
+                match delta.text {
+                    Some(text) if !text.is_empty() => return Ok(AnthropicStreamAction::Text(text)),
+                    _ => {}
+                }
+            }
+            Ok(AnthropicStreamAction::None)
+        }
+        "message_delta" => {
+            if let Some(delta) = envelope.delta {
+                if let Some(reason) = delta.stop_reason {
+                    *finish_reason = Some(reason);
+                }
+            }
+            Ok(AnthropicStreamAction::None)
+        }
+        "message_stop" => Ok(AnthropicStreamAction::Done),
+        _ => Ok(AnthropicStreamAction::None),
+    }
+}
+
+fn process_anthropic_events(
+    events: Vec<SseEvent>,
+    finish_reason: &mut Option<String>,
+    saw_done: &mut bool,
+) -> Result<Vec<StreamEvent>, ProviderError> {
+    let mut out = Vec::new();
+    for event in events {
+        match decode_anthropic_event(&event, finish_reason)? {
+            AnthropicStreamAction::None => {}
+            AnthropicStreamAction::Text(text) => out.push(StreamEvent::TextDelta(text)),
+            AnthropicStreamAction::Done => {
+                *saw_done = true;
+                break;
+            }
+        }
+    }
+    Ok(out)
 }

@@ -88,6 +88,12 @@ pub struct CompletionResponse {
     pub finish_reason: FinishReason,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEvent {
+    TextDelta(String),
+    Done { finish_reason: FinishReason },
+}
+
 /// Maps an OpenAI-compatible finish reason string.
 pub(crate) fn parse_openai_finish_reason(reason: Option<&str>) -> FinishReason {
     match reason {

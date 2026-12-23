@@ -111,4 +111,13 @@ local or proxy endpoints work. HTTP non-success responses become structured
 `thinking` blocks and unknown response fields are not folded into assistant
 text.
 
+## D014 — Streaming and SSE decoding
+
+Streaming uses SSE over HTTP chunked responses. `atlas-llm` decodes SSE bytes
+incrementally (no line/chunk assumptions) and normalizes both wire formats into
+`StreamEvent`s. A stream is successful only after the protocol completion
+marker (`[DONE]` for OpenAI, `message_stop` for Anthropic); premature EOF or a
+provider error event yields `ProviderError::Stream` rather than a partial
+success. Dropping `ProviderStream` cancels the underlying HTTP body.
+
 

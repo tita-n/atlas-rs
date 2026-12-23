@@ -31,6 +31,7 @@ nix = { version = "0.32.0", features = ["user"] }
 futures-util = { version = "0.3.34", features = ["sink"] }
 bytes = "1.12.2"
 async-trait = "0.1.92"
+async-stream = "0.3.6"
 reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "json", "stream", "http2", "charset"] }
 tempfile = "3.27.0"
 

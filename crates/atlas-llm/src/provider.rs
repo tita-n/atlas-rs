@@ -1,9 +1,12 @@
 //! The common interface implemented by every model provider.
 
+use std::pin::Pin;
+
 use async_trait::async_trait;
+use futures_util::{Stream, StreamExt};
 
 use crate::error::ProviderError;
-use crate::types::{CompletionRequest, CompletionResponse};
+use crate::types::{CompletionRequest, CompletionResponse, StreamEvent};
 
 #[async_trait]
 pub trait Provider: Send + Sync {
@@ -15,6 +18,29 @@ pub trait Provider: Send + Sync {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError>;
+
+    /// Starts one streaming completion request.
+    async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError>;
+}
+
+/// A stream of provider-neutral streaming events.
+pub struct ProviderStream {
+    inner: Pin<Box<dyn Stream<Item = Result<StreamEvent, ProviderError>> + Send>>,
+}
+
+impl ProviderStream {
+    pub(crate) fn new(
+        stream: impl Stream<Item = Result<StreamEvent, ProviderError>> + Send + 'static,
+    ) -> Self {
+        Self {
+            inner: Box::pin(stream),
+        }
+    }
+
+    /// Returns the next event, or `None` once the provider stream has ended.
+    pub async fn next(&mut self) -> Option<Result<StreamEvent, ProviderError>> {
+        self.inner.next().await
+    }
 }
 
 /// Validates a base URL and removes trailing slashes for endpoint joining.

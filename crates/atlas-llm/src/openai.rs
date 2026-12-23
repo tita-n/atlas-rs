@@ -1,12 +1,18 @@
 //! OpenAI-compatible chat completions provider.
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::error::ProviderError;
-use crate::provider::{api_error_message, build_http_client, normalize_base_url, Provider};
-use crate::types::{parse_openai_finish_reason, CompletionRequest, CompletionResponse, ToolCall};
+use crate::provider::{
+    api_error_message, build_http_client, normalize_base_url, Provider, ProviderStream,
+};
+use crate::sse::{SseDecoder, SseEvent};
+use crate::types::{
+    parse_openai_finish_reason, CompletionRequest, CompletionResponse, StreamEvent, ToolCall,
+};
 
 pub const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 
@@ -33,7 +39,7 @@ impl OpenAiProvider {
         Self::new(OPENAI_DEFAULT_BASE_URL, api_key)
     }
 
-    fn request_body(request: &CompletionRequest) -> serde_json::Value {
+    fn request_body(request: &CompletionRequest, streaming: bool) -> serde_json::Value {
         let messages: Vec<serde_json::Value> = request
             .messages
             .iter()
@@ -71,7 +77,34 @@ impl OpenAiProvider {
                 .collect();
             body["tools"] = json!(tools);
         }
+        if streaming {
+            body["stream"] = json!(true);
+        }
         body
+    }
+
+    async fn send(
+        &self,
+        request: &CompletionRequest,
+        streaming: bool,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let url = format!("{}/chat/completions", self.base_url);
+        let body = Self::request_body(request, streaming);
+        let mut builder = self.client.post(url).bearer_auth(&self.api_key).json(&body);
+        if streaming {
+            builder = builder.header("accept", "text/event-stream");
+        }
+        let response = builder.send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await?;
+            return Err(ProviderError::Api {
+                provider: "openai",
+                status: status.as_u16(),
+                message: api_error_message(&text),
+            });
+        }
+        Ok(response)
     }
 }
 
@@ -85,27 +118,91 @@ impl Provider for OpenAiProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        let url = format!("{}/chat/completions", self.base_url);
-        let body = Self::request_body(&request);
-        let response = self
-            .client
-            .post(url)
-            .bearer_auth(&self.api_key)
-            .json(&body)
-            .send()
-            .await?;
-
-        let status = response.status();
+        let response = self.send(&request, false).await?;
         let text = response.text().await?;
-        if !status.is_success() {
-            return Err(ProviderError::Api {
-                provider: "openai",
-                status: status.as_u16(),
-                message: api_error_message(&text),
-            });
-        }
-
         parse_openai_response(&text)
+    }
+
+    async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
+        let response = self.send(&request, true).await?;
+        let byte_stream = response.bytes_stream();
+        let stream = async_stream::stream! {
+            let mut decoder = SseDecoder::new();
+            let mut finish_reason = None;
+            let mut saw_done = false;
+            let mut bytes = byte_stream;
+
+            while let Some(chunk) = bytes.next().await {
+                match chunk {
+                    Ok(chunk) => match decoder.feed(&chunk) {
+                        Ok(events) => {
+                            match process_openai_events(events, &mut finish_reason, &mut saw_done) {
+                                Ok(out) => {
+                                    for event in out {
+                                        yield Ok(event);
+                                    }
+                                    if saw_done {
+                                        break;
+                                    }
+                                }
+                                Err(error) => {
+                                    yield Err(error);
+                                    return;
+                                }
+                            }
+                        }
+                        Err(message) => {
+                            yield Err(ProviderError::Stream {
+                                provider: "openai",
+                                message,
+                            });
+                            return;
+                        }
+                    },
+                    Err(error) => {
+                        yield Err(ProviderError::Http(error));
+                        return;
+                    }
+                }
+            }
+
+            if !saw_done {
+                match decoder.finish() {
+                    Ok(events) => {
+                        match process_openai_events(events, &mut finish_reason, &mut saw_done) {
+                            Ok(out) => {
+                                for event in out {
+                                    yield Ok(event);
+                                }
+                            }
+                            Err(error) => {
+                                yield Err(error);
+                                return;
+                            }
+                        }
+                    }
+                    Err(message) => {
+                        yield Err(ProviderError::Stream {
+                            provider: "openai",
+                            message,
+                        });
+                        return;
+                    }
+                }
+            }
+
+            if saw_done {
+                yield Ok(StreamEvent::Done {
+                    finish_reason: parse_openai_finish_reason(finish_reason.as_deref()),
+                });
+            } else {
+                yield Err(ProviderError::Stream {
+                    provider: "openai",
+                    message: "stream ended before completion marker".to_owned(),
+                });
+            }
+        };
+        Ok(ProviderStream::new(stream))
     }
 }
 
@@ -182,4 +279,73 @@ fn parse_openai_response(text: &str) -> Result<CompletionResponse, ProviderError
         tool_calls,
         finish_reason: parse_openai_finish_reason(choice.finish_reason.as_deref()),
     })
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiStreamChunk {
+    #[serde(default)]
+    choices: Vec<OpenAiStreamChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiStreamChoice {
+    #[serde(default)]
+    delta: OpenAiStreamDelta,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiStreamDelta {
+    #[serde(default)]
+    content: Option<String>,
+}
+
+enum OpenAiStreamAction {
+    None,
+    Text(String),
+    Done,
+}
+
+fn decode_openai_event(
+    event: &SseEvent,
+    finish_reason: &mut Option<String>,
+) -> Result<OpenAiStreamAction, ProviderError> {
+    if event.data.trim() == "[DONE]" {
+        return Ok(OpenAiStreamAction::Done);
+    }
+    let chunk: OpenAiStreamChunk =
+        serde_json::from_str(&event.data).map_err(|error| ProviderError::Stream {
+            provider: "openai",
+            message: format!("invalid SSE JSON: {error}"),
+        })?;
+    let Some(choice) = chunk.choices.into_iter().next() else {
+        return Ok(OpenAiStreamAction::None);
+    };
+    if let Some(reason) = choice.finish_reason {
+        *finish_reason = Some(reason);
+    }
+    match choice.delta.content {
+        Some(text) if !text.is_empty() => Ok(OpenAiStreamAction::Text(text)),
+        _ => Ok(OpenAiStreamAction::None),
+    }
+}
+
+fn process_openai_events(
+    events: Vec<SseEvent>,
+    finish_reason: &mut Option<String>,
+    saw_done: &mut bool,
+) -> Result<Vec<StreamEvent>, ProviderError> {
+    let mut out = Vec::new();
+    for event in events {
+        match decode_openai_event(&event, finish_reason)? {
+            OpenAiStreamAction::None => {}
+            OpenAiStreamAction::Text(text) => out.push(StreamEvent::TextDelta(text)),
+            OpenAiStreamAction::Done => {
+                *saw_done = true;
+                break;
+            }
+        }
+    }
+    Ok(out)
 }
