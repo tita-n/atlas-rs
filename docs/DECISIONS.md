@@ -36,3 +36,11 @@ a system `sqlite3` development package. Migrations are embedded in
 No destructive host commands are run as part of this build. If destructive
 security tests are added, they must run only in a disposable container/VM and
 must pass through a guard that refuses the real home and real repository.
+
+## D007 — Configuration format and defaults
+
+Configuration is TOML, read from `$XDG_CONFIG_HOME/atlas/config.toml`
+(`$HOME/.config/atlas/config.toml` when `XDG_CONFIG_HOME` is unset). A missing
+file uses validated defaults so a fresh service can start. Unknown keys and
+unknown log levels are rejected. Message-size limits are constrained to
+256..=1,048,576 bytes to bound memory use while allowing useful payloads.
