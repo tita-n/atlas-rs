@@ -44,3 +44,13 @@ Configuration is TOML, read from `$XDG_CONFIG_HOME/atlas/config.toml`
 file uses validated defaults so a fresh service can start. Unknown keys and
 unknown log levels are rejected. Message-size limits are constrained to
 256..=1,048,576 bytes to bound memory use while allowing useful payloads.
+
+## D008 — Structured log redaction
+
+Logs are JSON written to stderr so systemd/journald captures them without
+mixing output into protocol streams. All log bytes pass through a line-buffered
+filter that redacts common credential shapes (API-key/token/password fields,
+Authorization/Bearer values, URL passwords, and common token prefixes) before
+reaching the writer. This is defense-in-depth; code must still avoid logging
+secrets in the first place.
+
