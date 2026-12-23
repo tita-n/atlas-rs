@@ -1,0 +1,25 @@
+[package]
+name = "atlas-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "atlas"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+atlas-core = { path = "../atlas-core" }
+clap.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

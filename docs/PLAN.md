@@ -36,7 +36,7 @@ until that check is actually performed.
 
 ## Phase 1: Foundation
 
-- [ ] `P1-01` Cargo workspace exists with the foundational crates and buildable binaries.
+- [x] `P1-01` Cargo workspace exists with the foundational crates and buildable binaries.
 - [ ] `P1-02` CI workflow runs formatting, clippy, and tests.
 - [ ] `P1-03` Config loading and validation exists with tests.
 - [ ] `P1-04` Structured logging redacts secrets with tests.

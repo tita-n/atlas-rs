@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/atlas-core",
+    "crates/atlas-memory",
+    "crates/atlas-daemon",
+    "crates/atlas-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/tita-n/atlas-rust"
+
+[workspace.dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+thiserror = "2.0.21"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["fmt", "json", "env-filter"] }
+regex = "1.13.2"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "sync", "time"] }
+tokio-util = { version = "0.7.20", features = ["codec"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+clap = { version = "4.6.10", features = ["derive"] }
+nix = { version = "0.32.0", features = ["user"] }
+tempfile = "3.27.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
