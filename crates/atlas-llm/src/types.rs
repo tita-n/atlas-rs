@@ -91,7 +91,15 @@ pub struct CompletionResponse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
     TextDelta(String),
-    Done { finish_reason: FinishReason },
+    ToolCallDelta {
+        index: usize,
+        id: Option<String>,
+        name: Option<String>,
+        arguments_delta: String,
+    },
+    Done {
+        finish_reason: FinishReason,
+    },
 }
 
 /// Maps an OpenAI-compatible finish reason string.

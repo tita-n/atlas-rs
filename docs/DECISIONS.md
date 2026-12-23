@@ -120,4 +120,13 @@ marker (`[DONE]` for OpenAI, `message_stop` for Anthropic); premature EOF or a
 provider error event yields `ProviderError::Stream` rather than a partial
 success. Dropping `ProviderStream` cancels the underlying HTTP body.
 
+## D015 — Tool-call assembly
+
+Providers normalize tool-call fragments into `StreamEvent::ToolCallDelta` keyed
+by index. `StreamAssembler` is the single place that reassembles them into
+`ToolCall` values, so callers never parse provider-specific fragment layouts.
+Both the OpenAI `tool_calls` delta format and Anthropic `tool_use` content
+blocks feed the same assembler. Arguments must be valid JSON by completion;
+empty arguments become `{}`.
+
 

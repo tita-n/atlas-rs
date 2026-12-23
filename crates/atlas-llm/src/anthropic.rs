@@ -279,7 +279,11 @@ struct AnthropicStreamEnvelope {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
+    index: Option<usize>,
+    #[serde(default)]
     delta: Option<AnthropicStreamDelta>,
+    #[serde(default)]
+    content_block: Option<AnthropicStreamContentBlock>,
     #[serde(default)]
     error: Option<AnthropicStreamError>,
 }
@@ -291,7 +295,21 @@ struct AnthropicStreamDelta {
     #[serde(default)]
     text: Option<String>,
     #[serde(default)]
+    partial_json: Option<String>,
+    #[serde(default)]
     stop_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicStreamContentBlock {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    input: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -301,8 +319,7 @@ struct AnthropicStreamError {
 }
 
 enum AnthropicStreamAction {
-    None,
-    Text(String),
+    Events(Vec<StreamEvent>),
     Done,
 }
 
@@ -315,9 +332,15 @@ fn decode_anthropic_event(
             provider: "anthropic",
             message: format!("invalid SSE JSON: {error}"),
         })?;
-    if event.event.as_deref() == Some("error") || envelope.kind == "error" {
-        let message = envelope
-            .error
+    let AnthropicStreamEnvelope {
+        kind,
+        index,
+        delta,
+        content_block,
+        error,
+    } = envelope;
+    if event.event.as_deref() == Some("error") || kind == "error" {
+        let message = error
             .and_then(|error| error.message)
             .unwrap_or_else(|| "unknown stream error".to_owned());
         return Err(ProviderError::Stream {
@@ -325,29 +348,71 @@ fn decode_anthropic_event(
             message,
         });
     }
-    match envelope.kind.as_str() {
-        "content_block_delta" => {
-            let Some(delta) = envelope.delta else {
-                return Ok(AnthropicStreamAction::None);
-            };
-            if delta.kind.as_deref() == Some("text_delta") {
-                match delta.text {
-                    Some(text) if !text.is_empty() => return Ok(AnthropicStreamAction::Text(text)),
-                    _ => {}
+    let index = index.unwrap_or(0);
+    match kind.as_str() {
+        "content_block_start" => {
+            let mut events = Vec::new();
+            if let Some(block) = content_block {
+                if block.kind == "tool_use" {
+                    let id = block.id.filter(|value| !value.is_empty());
+                    let name = block.name.filter(|value| !value.is_empty());
+                    let arguments_delta = block
+                        .input
+                        .filter(|value| {
+                            !(value.is_object()
+                                && value.as_object().is_some_and(serde_json::Map::is_empty))
+                        })
+                        .map(|value| value.to_string())
+                        .unwrap_or_default();
+                    events.push(StreamEvent::ToolCallDelta {
+                        index,
+                        id,
+                        name,
+                        arguments_delta,
+                    });
                 }
             }
-            Ok(AnthropicStreamAction::None)
+            Ok(AnthropicStreamAction::Events(events))
+        }
+        "content_block_delta" => {
+            let Some(delta) = delta else {
+                return Ok(AnthropicStreamAction::Events(Vec::new()));
+            };
+            match delta.kind.as_deref() {
+                Some("text_delta") => match delta.text {
+                    Some(text) if !text.is_empty() => {
+                        Ok(AnthropicStreamAction::Events(vec![StreamEvent::TextDelta(
+                            text,
+                        )]))
+                    }
+                    _ => Ok(AnthropicStreamAction::Events(Vec::new())),
+                },
+                Some("input_json_delta") => match delta.partial_json {
+                    Some(partial_json) if !partial_json.is_empty() => {
+                        Ok(AnthropicStreamAction::Events(vec![
+                            StreamEvent::ToolCallDelta {
+                                index,
+                                id: None,
+                                name: None,
+                                arguments_delta: partial_json,
+                            },
+                        ]))
+                    }
+                    _ => Ok(AnthropicStreamAction::Events(Vec::new())),
+                },
+                _ => Ok(AnthropicStreamAction::Events(Vec::new())),
+            }
         }
         "message_delta" => {
-            if let Some(delta) = envelope.delta {
+            if let Some(delta) = delta {
                 if let Some(reason) = delta.stop_reason {
                     *finish_reason = Some(reason);
                 }
             }
-            Ok(AnthropicStreamAction::None)
+            Ok(AnthropicStreamAction::Events(Vec::new()))
         }
         "message_stop" => Ok(AnthropicStreamAction::Done),
-        _ => Ok(AnthropicStreamAction::None),
+        _ => Ok(AnthropicStreamAction::Events(Vec::new())),
     }
 }
 
@@ -359,8 +424,7 @@ fn process_anthropic_events(
     let mut out = Vec::new();
     for event in events {
         match decode_anthropic_event(&event, finish_reason)? {
-            AnthropicStreamAction::None => {}
-            AnthropicStreamAction::Text(text) => out.push(StreamEvent::TextDelta(text)),
+            AnthropicStreamAction::Events(events) => out.extend(events),
             AnthropicStreamAction::Done => {
                 *saw_done = true;
                 break;

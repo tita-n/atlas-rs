@@ -1,6 +1,7 @@
 //! Language-model provider clients, streaming, and model metadata.
 
 mod anthropic;
+mod assembler;
 mod error;
 mod openai;
 mod provider;
@@ -8,6 +9,7 @@ mod sse;
 mod types;
 
 pub use anthropic::{AnthropicProvider, ANTHROPIC_DEFAULT_BASE_URL, ANTHROPIC_VERSION};
+pub use assembler::{collect_stream, StreamAssembler};
 pub use error::ProviderError;
 pub use openai::{OpenAiProvider, OPENAI_DEFAULT_BASE_URL};
 pub use provider::{Provider, ProviderStream};

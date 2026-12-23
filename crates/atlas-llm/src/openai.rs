@@ -299,11 +299,30 @@ struct OpenAiStreamChoice {
 struct OpenAiStreamDelta {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<OpenAiStreamToolCall>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiStreamToolCall {
+    #[serde(default)]
+    index: usize,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<OpenAiStreamFunction>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiStreamFunction {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
 }
 
 enum OpenAiStreamAction {
-    None,
-    Text(String),
+    Events(Vec<StreamEvent>),
     Done,
 }
 
@@ -320,15 +339,36 @@ fn decode_openai_event(
             message: format!("invalid SSE JSON: {error}"),
         })?;
     let Some(choice) = chunk.choices.into_iter().next() else {
-        return Ok(OpenAiStreamAction::None);
+        return Ok(OpenAiStreamAction::Events(Vec::new()));
     };
     if let Some(reason) = choice.finish_reason {
         *finish_reason = Some(reason);
     }
-    match choice.delta.content {
-        Some(text) if !text.is_empty() => Ok(OpenAiStreamAction::Text(text)),
-        _ => Ok(OpenAiStreamAction::None),
+    let mut events = Vec::new();
+    if let Some(text) = choice.delta.content {
+        if !text.is_empty() {
+            events.push(StreamEvent::TextDelta(text));
+        }
     }
+    for call in choice.delta.tool_calls {
+        let id = call.id.filter(|value| !value.is_empty());
+        let (name, arguments_delta) = match call.function {
+            Some(function) => (
+                function.name.filter(|value| !value.is_empty()),
+                function.arguments.unwrap_or_default(),
+            ),
+            None => (None, String::new()),
+        };
+        if id.is_some() || name.is_some() || !arguments_delta.is_empty() {
+            events.push(StreamEvent::ToolCallDelta {
+                index: call.index,
+                id,
+                name,
+                arguments_delta,
+            });
+        }
+    }
+    Ok(OpenAiStreamAction::Events(events))
 }
 
 fn process_openai_events(
@@ -339,8 +379,7 @@ fn process_openai_events(
     let mut out = Vec::new();
     for event in events {
         match decode_openai_event(&event, finish_reason)? {
-            OpenAiStreamAction::None => {}
-            OpenAiStreamAction::Text(text) => out.push(StreamEvent::TextDelta(text)),
+            OpenAiStreamAction::Events(events) => out.extend(events),
             OpenAiStreamAction::Done => {
                 *saw_done = true;
                 break;

@@ -22,4 +22,8 @@ pub enum ProviderError {
         provider: &'static str,
         message: String,
     },
+    #[error("stream ended before completion")]
+    IncompleteStream,
+    #[error("invalid tool call arguments: {message}")]
+    InvalidToolArguments { message: String },
 }

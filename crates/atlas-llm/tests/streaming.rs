@@ -1,9 +1,10 @@
 use std::sync::{Arc, Mutex};
 
 use atlas_llm::{
-    AnthropicProvider, CompletionRequest, FinishReason, OpenAiProvider, Provider, ProviderError,
-    Role, StreamEvent,
+    collect_stream, AnthropicProvider, CompletionRequest, FinishReason, OpenAiProvider, Provider,
+    ProviderError, Role, StreamEvent,
 };
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -171,6 +172,9 @@ async fn openai_stream_yields_split_text_deltas_and_done() {
         match event {
             StreamEvent::TextDelta(delta) => text.push_str(&delta),
             StreamEvent::Done { finish_reason } => done = Some(finish_reason),
+            StreamEvent::ToolCallDelta { .. } => {
+                panic!("text-only stream must not emit tool call deltas")
+            }
         }
     }
     assert_eq!(text, "Hello é");
@@ -215,6 +219,9 @@ async fn anthropic_stream_yields_split_text_deltas_and_done() {
         match event {
             StreamEvent::TextDelta(delta) => text.push_str(&delta),
             StreamEvent::Done { finish_reason } => done = Some(finish_reason),
+            StreamEvent::ToolCallDelta { .. } => {
+                panic!("text-only stream must not emit tool call deltas")
+            }
         }
     }
     assert_eq!(text, "Hello");
@@ -256,4 +263,202 @@ async fn stream_http_errors_are_structured_api_errors() {
         }
         other => panic!("expected API error, got {other:?}"),
     }
+}
+
+fn openai_sse(value: serde_json::Value) -> String {
+    format!("data: {value}\n\n")
+}
+
+fn anthropic_sse(event: &str, value: serde_json::Value) -> String {
+    format!("event: {event}\ndata: {value}\n\n")
+}
+
+#[tokio::test]
+async fn openai_stream_assembles_interleaved_tool_call_fragments() {
+    let mut body = String::new();
+    body.push_str(&openai_sse(json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"content": "Calling. "},
+            "finish_reason": null
+        }]
+    })));
+    body.push_str(&openai_sse(json!({
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\":\"Pa"}
+                }]
+            },
+            "finish_reason": null
+        }]
+    })));
+    body.push_str(&openai_sse(json!({
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "tool_calls": [
+                    {"index": 0, "function": {"arguments": "ris\"}"}},
+                    {
+                        "index": 1,
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "get_time", "arguments": "{\"tz\":\"UTC\"}"}
+                    }
+                ]
+            },
+            "finish_reason": null
+        }]
+    })));
+    body.push_str(&openai_sse(json!({
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+    })));
+    body.push_str("data: [DONE]\n\n");
+    let chunks = split_at_byte_boundaries(body.as_bytes(), 11);
+
+    let capture = Arc::new(Mutex::new(None));
+    let base_url = spawn_streaming_server(200, chunks, capture).await;
+    let provider = OpenAiProvider::new(base_url, "sk-tools").expect("openai provider");
+    let stream = provider
+        .stream(CompletionRequest::text("gpt-tools", Role::User, "weather?"))
+        .await
+        .expect("openai stream");
+    let response = collect_stream(stream).await.expect("assembled response");
+
+    assert_eq!(response.content, "Calling. ");
+    assert_eq!(response.finish_reason, FinishReason::ToolCalls);
+    assert_eq!(response.tool_calls.len(), 2);
+    assert_eq!(response.tool_calls[0].id, "call_1");
+    assert_eq!(response.tool_calls[0].name, "get_weather");
+    assert_eq!(response.tool_calls[0].arguments, json!({"city": "Paris"}));
+    assert_eq!(response.tool_calls[1].id, "call_2");
+    assert_eq!(response.tool_calls[1].name, "get_time");
+    assert_eq!(response.tool_calls[1].arguments, json!({"tz": "UTC"}));
+}
+
+#[tokio::test]
+async fn anthropic_stream_assembles_tool_calls_from_input_json_deltas() {
+    let mut body = String::new();
+    body.push_str(&anthropic_sse(
+        "message_start",
+        json!({"type": "message_start", "message": {
+            "id": "msg_tools", "type": "message", "role": "assistant",
+            "content": [], "model": "claude-tools"
+        }}),
+    ));
+    body.push_str(&anthropic_sse(
+        "content_block_start",
+        json!({"type": "content_block_start", "index": 0, "content_block": {
+            "type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}
+        }}),
+    ));
+    body.push_str(&anthropic_sse(
+        "content_block_delta",
+        json!({"type": "content_block_delta", "index": 0, "delta": {
+            "type": "text_delta", "text": "Checking. "
+        }}),
+    ));
+    body.push_str(&anthropic_sse(
+        "content_block_delta",
+        json!({"type": "content_block_delta", "index": 0, "delta": {
+            "type": "input_json_delta", "partial_json": "{\"city\":\"Pa"
+        }}),
+    ));
+    body.push_str(&anthropic_sse(
+        "content_block_start",
+        json!({"type": "content_block_start", "index": 1, "content_block": {
+            "type": "tool_use", "id": "toolu_2", "name": "get_time", "input": {}
+        }}),
+    ));
+    body.push_str(&anthropic_sse(
+        "content_block_delta",
+        json!({"type": "content_block_delta", "index": 1, "delta": {
+            "type": "input_json_delta", "partial_json": "{\"tz\":\"UTC\"}"
+        }}),
+    ));
+    body.push_str(&anthropic_sse(
+        "content_block_delta",
+        json!({"type": "content_block_delta", "index": 0, "delta": {
+            "type": "input_json_delta", "partial_json": "ris\"}"
+        }}),
+    ));
+    body.push_str(&anthropic_sse(
+        "content_block_stop",
+        json!({"type": "content_block_stop", "index": 0}),
+    ));
+    body.push_str(&anthropic_sse(
+        "content_block_stop",
+        json!({"type": "content_block_stop", "index": 1}),
+    ));
+    body.push_str(&anthropic_sse(
+        "message_delta",
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+    ));
+    body.push_str(&anthropic_sse(
+        "message_stop",
+        json!({"type": "message_stop"}),
+    ));
+    let chunks = split_at_byte_boundaries(body.as_bytes(), 13);
+
+    let capture = Arc::new(Mutex::new(None));
+    let base_url = spawn_streaming_server(200, chunks, capture).await;
+    let provider = AnthropicProvider::new(base_url, "sk-ant-tools").expect("anthropic provider");
+    let stream = provider
+        .stream(CompletionRequest::text(
+            "claude-tools",
+            Role::User,
+            "weather?",
+        ))
+        .await
+        .expect("anthropic stream");
+    let response = collect_stream(stream).await.expect("assembled response");
+
+    assert_eq!(response.content, "Checking. ");
+    assert_eq!(response.finish_reason, FinishReason::ToolCalls);
+    assert_eq!(response.tool_calls.len(), 2);
+    assert_eq!(response.tool_calls[0].id, "toolu_1");
+    assert_eq!(response.tool_calls[0].name, "get_weather");
+    assert_eq!(response.tool_calls[0].arguments, json!({"city": "Paris"}));
+    assert_eq!(response.tool_calls[1].id, "toolu_2");
+    assert_eq!(response.tool_calls[1].name, "get_time");
+    assert_eq!(response.tool_calls[1].arguments, json!({"tz": "UTC"}));
+}
+
+#[tokio::test]
+async fn assembler_rejects_invalid_tool_call_arguments() {
+    let mut body = String::new();
+    body.push_str(&openai_sse(json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"tool_calls": [{
+                "index": 0, "id": "call_bad", "type": "function",
+                "function": {"name": "broken", "arguments": "not-json"}
+            }]},
+            "finish_reason": null
+        }]
+    })));
+    body.push_str(&openai_sse(json!({
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+    })));
+    body.push_str("data: [DONE]\n\n");
+
+    let capture = Arc::new(Mutex::new(None));
+    let base_url = spawn_streaming_server(200, vec![body.into_bytes()], capture).await;
+    let provider = OpenAiProvider::new(base_url, "sk-tools").expect("openai provider");
+    let stream = provider
+        .stream(CompletionRequest::text("gpt-tools", Role::User, "bad args"))
+        .await
+        .expect("openai stream");
+    let error = match collect_stream(stream).await {
+        Ok(_) => panic!("invalid tool arguments must error"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, ProviderError::InvalidToolArguments { .. }),
+        "unexpected error: {error:?}"
+    );
 }
