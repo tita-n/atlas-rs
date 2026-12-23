@@ -9,17 +9,17 @@ until that check is actually performed.
 
 - [x] `RULE-01` Save this specification as `docs/SPEC.md`; create `PLAN.md`, `PROGRESS.md`, and `DECISIONS.md`.
 - [x] `RULE-02` At the start of every session, read SPEC, PLAN, and PROGRESS before touching code.
-- [ ] `RULE-03` Work one checkbox at a time: read related code, write a failing test, implement, run checks, commit, push, tick it, update PROGRESS.
-- [ ] `RULE-04` After every task, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` must pass.
-- [ ] `RULE-05` Never claim something works without the command and real output; write "not verified" when not run.
-- [ ] `RULE-06` No stubs, `todo!()`, `unimplemented!()`, fake success messages, or assertion-free tests; no runtime `unwrap`/`expect`; forbid `unsafe` unless justified in DECISIONS.
-- [ ] `RULE-07` Never delete, skip, or weaken a test or security check to make something pass.
-- [ ] `RULE-08` Verify crate APIs and command flags against the installed version's docs/source or man page; do not invent names.
-- [ ] `RULE-09` If the same error survives three attempts, record attempts in PROGRESS, search for the cause, and change approach.
-- [ ] `RULE-10` Destructive tests run only in a throwaway container/VM on copies; a guard refuses the real home/repo; an unexecuted test is INVALID, not pass.
-- [ ] `RULE-11` Never force-push or rewrite history.
-- [ ] `RULE-12` Ask only when a choice is irreversible, costs money, or changes what Atlas is.
-- [ ] `RULE-13` Keep the old TypeScript repo (including sandbox branch and `tools/sandbox-matrix`) read-only reference.
+- [x] `RULE-03` Work one checkbox at a time: read related code, write a failing test, implement, run checks, commit, push, tick it, update PROGRESS.
+- [x] `RULE-04` After every task, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` must pass.
+- [x] `RULE-05` Never claim something works without the command and real output; write "not verified" when not run.
+- [x] `RULE-06` No stubs, `todo!()`, `unimplemented!()`, fake success messages, or assertion-free tests; no runtime `unwrap`/`expect`; forbid `unsafe` unless justified in DECISIONS.
+- [x] `RULE-07` Never delete, skip, or weaken a test or security check to make something pass.
+- [x] `RULE-08` Verify crate APIs and command flags against the installed version's docs/source or man page; do not invent names.
+- [x] `RULE-09` If the same error survives three attempts, record attempts in PROGRESS, search for the cause, and change approach.
+- [x] `RULE-10` Destructive tests run only in a throwaway container/VM on copies; a guard refuses the real home/repo; an unexecuted test is INVALID, not pass.
+- [x] `RULE-11` Never force-push or rewrite history.
+- [x] `RULE-12` Ask only when a choice is irreversible, costs money, or changes what Atlas is.
+- [x] `RULE-13` Keep the old TypeScript repo (including sandbox branch and `tools/sandbox-matrix`) read-only reference.
 
 ## 1. Architecture
 
@@ -27,8 +27,8 @@ until that check is actually performed.
 - [ ] `ARCH-02` Create and use the prescribed crate set: `atlas-core`, `atlas-llm`, `atlas-agent`, `atlas-tools`, `atlas-guard`, `atlas-sandbox`, `atlas-broker`, `atlas-memory`, `atlas-voice`, `atlas-desktop`, `atlas-daemon`, `atlas-tui`, `atlas-cli`.
 - [ ] `ARCH-03` The daemon owns all state; TUI and CLI are clients.
 - [ ] `ARCH-04` TUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR` with versioned JSON messages.
-- [ ] `ARCH-05` Reject other users' connections to the daemon socket.
-- [ ] `ARCH-06` XDG config/data/state paths live under `atlas/`; directories are 0700 and files 0600.
+- [x] `ARCH-05` Reject other users' connections to the daemon socket.
+- [x] `ARCH-06` XDG config/data/state paths live under `atlas/`; directories are 0700 and files 0600.
 - [ ] `ARCH-07` Exactly one function executes tool calls: `guard.check()`, run, `audit.record()`; no other path may spawn processes or write files for the model.
 - [ ] `ARCH-08` Add a test that fails if process spawning appears outside the allowed modules.
 - [x] `ARCH-09` Define assistant states `Idle`, `Listening`, `Thinking`, `Acting`, `AwaitingApproval`, `Speaking`, `Muted`, `Offline`, `Error`; define and test legal transitions.
@@ -46,8 +46,8 @@ until that check is actually performed.
 - [x] `P1-08` Socket protocol is versioned JSON with framing, size limits, and malformed-message tests.
 - [x] `P1-09` Daemon rejects other-user socket peers using kernel peer credentials.
 - [x] `P1-10` `atlas` CLI connects to the daemon as a client with status and daemon commands.
-- [ ] `P1-11` systemd user service unit is provided and installable.
-- [ ] `P1-12` Proof: service starts, survives restart, and a client connects; evidence recorded.
+- [x] `P1-11` systemd user service unit is provided and installable.
+- [x] `P1-12` Proof: service starts, survives restart, and a client connects; evidence recorded.
 
 ## Phase 2: Models
 

@@ -2,11 +2,13 @@
 
 ## Current state
 
-- Phase 1: implementing foundation.
+- Phase 1: complete; all P1 checkboxes and ARCH-05/06/09 are ticked.
+- Next: Phase 2 (Models) per SPEC/PLAN.
 - Session start: read `docs/SPEC.md`, `docs/PLAN.md`, and `docs/PROGRESS.md` before touching code.
 - New Rust workspace: `/home/titan/atlas-rust` (separate from the read-only TypeScript repo).
 - Toolchain: rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1 (3acc79c0f 2026-11-05).
 - Rust was installed through the official `rustup` installer because `rustc` and `cargo` were not present.
+- Installed service on this host: `atlas-daemon.service` is enabled and active as a systemd user unit; binaries are in `~/.local/bin`.
 
 ## Done
 
@@ -21,15 +23,29 @@
 - `P1-06`: migration `0001_initial.sql` creates `messages`, `facts`, `corrections`, `audit` (append-only triggers), `approvals`, `grants`, `routines`, `tasks`, `usage`, and `skills` with constraints/indexes; integration test verifies tables and enforcement.
 - `ARCH-09`: `atlas-core::state` defines all nine assistant states, JSON names, full 9×9 transition table, `AssistantStateMachine`; 3 tests pass.
 - Protocol types added in `atlas-core::protocol`: versioned `Request`/`Response`, `Method` (ping/status/shutdown), `StatusInfo`, `ErrorCode`/`ErrorPayload`, strict unknown-field rejection, response invariants; 5 protocol tests including `LinesCodec` split-frame and oversize-limit tests pass.
-- `P1-07`, `P1-08`, `P1-09`: `atlas-daemon::Daemon` validates config, opens private SQLite under XDG data, binds `$XDG_RUNTIME_DIR/atlas/daemon.sock` with mode 0600, replaces stale sockets but refuses live daemons, regular files, and symlinks; serves versioned JSON lines with configurable max size, malformed/unknown/version errors, clean shutdown on request or SIGINT/SIGTERM, offline transition, connection drain, and socket removal. Kernel peer credentials (`SO_PEERCRED` via Tokio `peer_cred()`) are compared with `geteuid()`; same-UID integration plus kernel-credential/unit-policy tests pass (`cargo test -p atlas-daemon --test daemon`: 3 passed; daemon unit tests: 2 passed). Cross-UID live rejection could not be executed as this non-root host has only one usable UID; the policy and credential retrieval are tested, end-to-end cross-UID denial is not verified.
+- `P1-07`, `P1-08`, `P1-09`: `atlas-daemon::Daemon` validates config, opens private SQLite under XDG data, binds `$XDG_RUNTIME_DIR/atlas/daemon.sock` with mode 0600, replaces stale sockets but refuses live daemons, regular files, and symlinks; serves versioned JSON lines with configurable max size, malformed/unknown/version errors, clean shutdown on request or SIGINT/SIGTERM, offline transition, connection drain, and socket removal. Kernel peer credentials (`SO_PEERCRED` via Tokio `peer_cred()`) are compared with `geteuid()`; same-UID integration plus kernel-credential/unit-policy tests pass (`cargo test -p atlas-daemon --test daemon`: 3 passed; daemon unit tests: 2 passed). Real cross-UID rejection was then executed with `scripts/verify-peer-uid.sh` (see below).
 - `P1-10`: `atlas-cli` `Client` speaks framed versioned JSON over the Unix socket; `atlas ping`, `atlas status`, `atlas daemon status`, and `atlas daemon stop` work with config-loaded size limits, strict response validation/id matching, and daemon error propagation. 3 tests in `crates/atlas-cli/tests/cli.rs` pass, including spawning the real `atlas` binary against a live daemon, invalid config rejection, clean stop, and connection failure after shutdown.
-- `P1-02`: `.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` on Rust 1.100.1 after checked-out v7 checkout action, toolchain, and Cargo cache. YAML parsed with Python/PyYAML and command list asserted; local equivalents pass.
+- `P1-02`: `.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` on Rust 1.100.1 after checked-out v7 checkout action, toolchain, and Cargo cache. YAML parsed with Python/PyYAML and command list asserted; local equivalents pass. GitHub Actions run 51212928798 completed with conclusion `success`.
+- `P1-11`: `packaging/systemd/atlas-daemon.service` (Type=simple, `ExecStart=%h/.local/bin/atlas-daemon`, `Restart=on-failure`, `RestartSec=2`, `TimeoutStopSec=10`, `UMask=0077`, `NoNewPrivileges=yes`, `WantedBy=default.target`) and `scripts/install-systemd-user.sh` (release build, install `atlas`/`atlas-daemon`, install unit, daemon-reload, enable, restart, wait for `atlas ping` readiness). Staged install into a temporary `ATLAS_INSTALL_ROOT` produced mode 0700 bin dir, 0755 binaries, 0644 unit, and substituted ExecStart. Full install ran and `systemd-analyze --user verify` exited 0.
+- `P1-12`: Real installed service proof on this host:
+  - `scripts/install-systemd-user.sh`: `Active: active (running)`, `Main PID: 38276`, `Starting atlas daemon`, `daemon listening`, then `atlas ping` -> `pong`.
+  - `systemctl --user restart atlas-daemon.service`: before PID 38276, after PID 38330; `atlas ping` -> `pong`; `atlas daemon status` -> `daemon_version: 0.1.0`, `protocol_version: 1`, `pid: 38330`, `state: idle`, `schema_version: 1`.
+  - Crash/restart recovery: `kill -KILL` of PID 37988; systemd counted NRestarts=1, launched PID 38101, stale socket was replaced; after ready, `atlas ping` -> `pong` and `atlas status` reported pid 38101, idle, schema 1.
+  - Path permissions observed: config/data/state/runtime dirs 700, `atlas.db` 600, `daemon.sock` 600.
+  - `systemctl --user is-enabled atlas-daemon.service` -> `enabled`; `is-active` -> `active`; `systemd-analyze --user verify ...` exit 0.
+- Cross-UID rejection proof (`scripts/verify-peer-uid.sh`): daemon ran in a throwaway temp root whose socket/dirs were widened there only; a real client process in a user namespace as host UID 524288 (distinct from daemon UID 1000) connected and was rejected: client exit 1 `failed to read response from daemon: Connection reset by peer`, daemon log `WARN rejected socket peer from another user {"peer_uid":524288,"daemon_uid":1000}`; same-UID client ping -> `pong`; `daemon stop` removed socket. This is an executed cross-UID denial, not merely a unit test.
 - Researched current crate versions: tokio 1.55.0, tokio-util 0.7.20, rusqlite 0.44.0, serde 1.0.230, serde_json 1.0.157, toml 1.2.3+spec-1.1.0, tracing 0.1.45, tracing-subscriber 0.3.24, regex 1.13.2, thiserror 2.0.21, clap 4.6.10, nix 0.32.0.
+
+## Phase 1 report
+
+- Done with evidence: RULE-01..13; ARCH-01, ARCH-05, ARCH-06, ARCH-09; P1-01..P1-12 (including CI success run 51212928798 and live systemd proof above).
+- Partial: ARCH-02 (only Phase 1 crates exist; others are added with their phases), ARCH-03 and ARCH-04 (daemon + CLI client/socket are done; TUI is not built yet).
+- Missing until later phases: ARCH-07/08/10 and all Phase 2+ items.
+- Only the user's real voice and microphone can confirm: no Phase 1 requirement depends on them; that begins with Phase 6.
 
 ## Next
 
-1. P1-11 systemd user unit/installer, P1-12 Phase 1 proof with real service start/restart/client connection.
-2. Report Phase 1, then begin Phase 2 models crate.
+1. Phase 2: create `atlas-llm` with `Provider` trait, OpenAI-compatible and Anthropic-compatible streaming providers, tool-call fragment assembly, cancellation, timeouts, retry backoff, models.dev catalog/cache, reasoning stripping, identity injection, and fallback; mock-server proof.
 
 ## How to run
 
@@ -40,6 +56,8 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+scripts/install-systemd-user.sh
+scripts/verify-peer-uid.sh
 ```
 
 ## Notes

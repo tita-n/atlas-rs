@@ -79,4 +79,25 @@ effective UID; others are logged and disconnected. SIGINT/SIGTERM and the
 `shutdown` request trigger the same offline transition and bounded connection
 drain.
 
+## D011 — systemd user unit and installer
+
+The daemon ships as a `systemd --user` service (`atlas-daemon.service`) under
+`default.target`, using `Restart=on-failure`, a 2 second restart delay, a 10
+second stop timeout, `UMask=0077`, and `NoNewPrivileges=yes`. The installer
+builds release binaries locked to `Cargo.lock`, installs `atlas` and
+`atlas-daemon` into `~/.local/bin`, installs the unit into the user unit
+directory, reloads the user manager, enables and restarts the service, and
+waits until `atlas ping` succeeds before reporting success. A staging root
+(`ATLAS_INSTALL_ROOT`) exercises installation without touching the host.
+
+## D012 — Cross-UID rejection verification
+
+Unprivileged cross-UID testing uses an unprivileged user namespace with
+mapped subordinate UID/GID ranges from `/etc/subuid` and `/etc/subgid`. A
+throwaway temp runtime root widens only its test directory and socket so the
+kernel permits the connect attempt; the daemon must still reject it from
+`SO_PEERCRED`. The production runtime directory and socket remain 0700/0600.
+`scripts/verify-peer-uid.sh` records this check and fails if the other-UID
+peer is accepted or if the rejection log is absent.
+
 
