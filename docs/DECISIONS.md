@@ -204,3 +204,15 @@ backoff and cancellation policy; for streams it withholds buffered reasoning
 and whitespace until real visible text or a tool-call delta arrives, discards
 those events if the attempt ends reasoning-only, then retries transparently and
 forwards only the successful attempt's events.
+
+## D023 — Atlas identity on every request
+
+`atlas-llm::identity` defines `ATLAS_IDENTITY = "Atlas"` and a static
+`ATLAS_IDENTITY_INSTRUCTION` that does not name or vary by provider or model.
+Both OpenAI-compatible and Anthropic-compatible providers call
+`ensure_identity_instruction` before serializing every completion and stream
+request, including retries. It inserts the instruction as a leading system
+message when absent and leaves an existing copy in place. Anthropic joins all
+system messages into its top-level `system` field, with identity first, while
+OpenAI sends them in order as system messages; existing system prompts are
+preserved.

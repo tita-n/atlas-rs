@@ -9,6 +9,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ProviderError;
+use crate::identity::ensure_identity_instruction;
 use crate::provider::{
     api_error_message, build_http_client, normalize_base_url, Provider, ProviderStream,
     DEFAULT_REQUEST_TIMEOUT,
@@ -104,7 +105,8 @@ impl OpenAiProvider {
         streaming: bool,
     ) -> Result<reqwest::Response, ProviderError> {
         let url = format!("{}/chat/completions", self.base_url);
-        let body = Self::request_body(request, streaming);
+        let prepared = ensure_identity_instruction(request.clone());
+        let body = Self::request_body(&prepared, streaming);
         let mut builder = self.client.post(url).bearer_auth(&self.api_key).json(&body);
         if streaming {
             builder = builder.header("accept", "text/event-stream");

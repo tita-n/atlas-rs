@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use atlas_llm::{
     AnthropicProvider, CompletionRequest, FinishReason, Message, OpenAiProvider, Provider,
-    ProviderError, Role,
+    ProviderError, Role, ATLAS_IDENTITY_INSTRUCTION,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -149,8 +149,12 @@ async fn openai_provider_sends_compatible_request_and_parses_response() {
     assert_eq!(captured.header("authorization"), Some("Bearer sk-test"));
     let sent: serde_json::Value = serde_json::from_str(&captured.body).expect("request body JSON");
     assert_eq!(sent["model"], "gpt-test");
-    assert_eq!(sent["messages"][0]["role"], "user");
-    assert_eq!(sent["messages"][0]["content"], "Hello");
+    let messages = sent["messages"].as_array().expect("messages array");
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[0]["content"], ATLAS_IDENTITY_INSTRUCTION);
+    assert_eq!(messages[1]["role"], "user");
+    assert_eq!(messages[1]["content"], "Hello");
     assert_eq!(sent["max_tokens"], 64);
     assert_eq!(sent["temperature"], 0.0);
 }
@@ -207,7 +211,10 @@ async fn anthropic_provider_sends_compatible_request_and_parses_response() {
     assert!(captured.header("authorization").is_none());
     let sent: serde_json::Value = serde_json::from_str(&captured.body).expect("request body JSON");
     assert_eq!(sent["model"], "claude-test");
-    assert_eq!(sent["system"], "Be concise.");
+    assert_eq!(
+        sent["system"],
+        format!("{ATLAS_IDENTITY_INSTRUCTION}\n\nBe concise.")
+    );
     assert_eq!(sent["max_tokens"], 128);
     assert_eq!(
         sent["messages"].as_array().expect("messages array").len(),
