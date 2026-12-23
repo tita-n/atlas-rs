@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::ProviderError;
 use crate::provider::{
@@ -124,25 +125,58 @@ impl Provider for AnthropicProvider {
         "anthropic"
     }
 
-    async fn complete(
+    async fn complete_with_cancel(
         &self,
         request: CompletionRequest,
+        cancel: CancellationToken,
     ) -> Result<CompletionResponse, ProviderError> {
-        let response = self.send(&request, false).await?;
-        let text = response.text().await?;
-        parse_anthropic_response(&text)
+        if cancel.is_cancelled() {
+            return Err(ProviderError::Cancelled);
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(ProviderError::Cancelled),
+            result = async {
+                let response = self.send(&request, false).await?;
+                let text = response.text().await?;
+                parse_anthropic_response(&text)
+            } => result,
+        }
     }
 
-    async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
-        let response = self.send(&request, true).await?;
+    async fn stream_with_cancel(
+        &self,
+        request: CompletionRequest,
+        cancel: CancellationToken,
+    ) -> Result<ProviderStream, ProviderError> {
+        if cancel.is_cancelled() {
+            return Err(ProviderError::Cancelled);
+        }
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            result = self.send(&request, true) => result?,
+        };
         let byte_stream = response.bytes_stream();
+        let stream_cancel = cancel.clone();
         let stream = async_stream::stream! {
             let mut decoder = SseDecoder::new();
             let mut finish_reason = None;
             let mut saw_done = false;
             let mut bytes = byte_stream;
 
-            while let Some(chunk) = bytes.next().await {
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = stream_cancel.cancelled() => {
+                        yield Err(ProviderError::Cancelled);
+                        return;
+                    }
+                    next = bytes.next() => next,
+                };
+                let Some(chunk) = next else {
+                    break;
+                };
                 match chunk {
                     Ok(chunk) => match decoder.feed(&chunk) {
                         Ok(events) => {

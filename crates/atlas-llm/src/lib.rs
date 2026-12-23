@@ -13,6 +13,7 @@ pub use assembler::{collect_stream, StreamAssembler};
 pub use error::ProviderError;
 pub use openai::{OpenAiProvider, OPENAI_DEFAULT_BASE_URL};
 pub use provider::{Provider, ProviderStream};
+pub use tokio_util::sync::CancellationToken;
 pub use types::{
     CompletionRequest, CompletionResponse, FinishReason, Message, Role, StreamEvent, ToolCall,
     ToolDefinition,

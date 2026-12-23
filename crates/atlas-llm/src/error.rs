@@ -26,4 +26,6 @@ pub enum ProviderError {
     IncompleteStream,
     #[error("invalid tool call arguments: {message}")]
     InvalidToolArguments { message: String },
+    #[error("request was cancelled")]
+    Cancelled,
 }

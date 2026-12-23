@@ -54,7 +54,7 @@ until that check is actually performed.
 - [x] `P2-01` One `Provider` trait with OpenAI-compatible and Anthropic-compatible implementations.
 - [x] `P2-02` Streaming support in both providers.
 - [x] `P2-03` Tool calls assembled from streamed fragments.
-- [ ] `P2-04` Cancellation support for in-flight requests.
+- [x] `P2-04` Cancellation support for in-flight requests.
 - [ ] `P2-05` Request timeouts.
 - [ ] `P2-06` Retries with backoff.
 - [ ] `P2-07` models.dev integration for providers, context size, and price; cache with daily refresh.

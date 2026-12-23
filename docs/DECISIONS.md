@@ -129,4 +129,13 @@ Both the OpenAI `tool_calls` delta format and Anthropic `tool_use` content
 blocks feed the same assembler. Arguments must be valid JSON by completion;
 empty arguments become `{}`.
 
+## D016 — Cancellation semantics
+
+Cancellation is cooperative via `tokio_util::sync::CancellationToken`, passed
+explicitly to `complete_with_cancel` / `stream_with_cancel`. A pre-cancelled
+token fails before network I/O. During an in-flight request or stalled stream,
+cancellation immediately resolves to `ProviderError::Cancelled` and drops the
+underlying HTTP body. The non-cancellable methods remain convenience wrappers
+over fresh tokens.
+
 

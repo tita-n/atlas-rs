@@ -4,6 +4,7 @@ use std::pin::Pin;
 
 use async_trait::async_trait;
 use futures_util::{Stream, StreamExt};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::ProviderError;
 use crate::types::{CompletionRequest, CompletionResponse, StreamEvent};
@@ -13,14 +14,34 @@ pub trait Provider: Send + Sync {
     /// Stable provider identifier used in logs and configuration.
     fn id(&self) -> &'static str;
 
-    /// Performs one non-streaming completion request.
+    /// Performs one cancellable completion request.
+    async fn complete_with_cancel(
+        &self,
+        request: CompletionRequest,
+        cancel: CancellationToken,
+    ) -> Result<CompletionResponse, ProviderError>;
+
+    /// Performs one completion request without external cancellation.
     async fn complete(
         &self,
         request: CompletionRequest,
-    ) -> Result<CompletionResponse, ProviderError>;
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete_with_cancel(request, CancellationToken::new())
+            .await
+    }
 
-    /// Starts one streaming completion request.
-    async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError>;
+    /// Starts one cancellable streaming completion request.
+    async fn stream_with_cancel(
+        &self,
+        request: CompletionRequest,
+        cancel: CancellationToken,
+    ) -> Result<ProviderStream, ProviderError>;
+
+    /// Starts one streaming completion request without external cancellation.
+    async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
+        self.stream_with_cancel(request, CancellationToken::new())
+            .await
+    }
 }
 
 /// A stream of provider-neutral streaming events.
