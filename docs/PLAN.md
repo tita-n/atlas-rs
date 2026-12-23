@@ -23,7 +23,7 @@ until that check is actually performed.
 
 ## 1. Architecture
 
-- [ ] `ARCH-01` Cargo workspace where each crate has one job and depends only on what it needs.
+- [x] `ARCH-01` Cargo workspace where each crate has one job and depends only on what it needs.
 - [ ] `ARCH-02` Create and use the prescribed crate set: `atlas-core`, `atlas-llm`, `atlas-agent`, `atlas-tools`, `atlas-guard`, `atlas-sandbox`, `atlas-broker`, `atlas-memory`, `atlas-voice`, `atlas-desktop`, `atlas-daemon`, `atlas-tui`, `atlas-cli`.
 - [ ] `ARCH-03` The daemon owns all state; TUI and CLI are clients.
 - [ ] `ARCH-04` TUI/CLI communicate over a Unix socket in `$XDG_RUNTIME_DIR` with versioned JSON messages.
@@ -40,8 +40,8 @@ until that check is actually performed.
 - [ ] `P1-02` CI workflow runs formatting, clippy, and tests.
 - [x] `P1-03` Config loading and validation exists with tests.
 - [x] `P1-04` Structured logging redacts secrets with tests.
-- [ ] `P1-05` SQLite opens under XDG data with permissions 0700/0600 and runs versioned migrations.
-- [ ] `P1-06` Initial SQLite schema includes messages, facts, corrections, audit, approvals, grants, routines, tasks, usage, and skills.
+- [x] `P1-05` SQLite opens under XDG data with permissions 0700/0600 and runs versioned migrations.
+- [x] `P1-06` Initial SQLite schema includes messages, facts, corrections, audit, approvals, grants, routines, tasks, usage, and skills.
 - [ ] `P1-07` Daemon starts, owns state, serves the socket, and shuts down cleanly.
 - [ ] `P1-08` Socket protocol is versioned JSON with framing, size limits, and malformed-message tests.
 - [ ] `P1-09` Daemon rejects other-user socket peers using kernel peer credentials.

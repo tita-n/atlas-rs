@@ -10,6 +10,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+atlas-core = { path = "../atlas-core" }
 rusqlite.workspace = true
 thiserror.workspace = true
 

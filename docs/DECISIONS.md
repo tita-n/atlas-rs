@@ -54,3 +54,16 @@ Authorization/Bearer values, URL passwords, and common token prefixes) before
 reaching the writer. This is defense-in-depth; code must still avoid logging
 secrets in the first place.
 
+## D009 — SQLite migration and schema approach
+
+The database file is pre-created with mode 0600, then opened with rusqlite's
+bundled SQLite. `PRAGMA foreign_keys=ON`, `synchronous=FULL`, and a 5 second
+busy timeout are set on open. Embedded migrations are applied in one
+transaction and `PRAGMA user_version` is bumped inside that transaction, so a
+failed migration rolls back both schema and version. A database newer than the
+binary is refused. Audit rows are protected by UPDATE/DELETE triggers from the
+initial schema. The initial ten tables use integer primary keys, SQLite
+`CHECK` constraints for enums/counts, and indexes on common timestamp/status
+lookups.
+
+

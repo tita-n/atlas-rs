@@ -109,6 +109,7 @@ dependencies = [
 name = "atlas-memory"
 version = "0.1.0"
 dependencies = [
+ "atlas-core",
  "rusqlite",
  "tempfile",
  "thiserror",

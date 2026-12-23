@@ -17,6 +17,8 @@
 - `P1-01`: Cargo workspace with `atlas-core`, `atlas-memory`, `atlas-daemon`, and `atlas-cli` crates; `cargo build --bins` builds `atlas` and `atlas-daemon`. Workspace forbids `unsafe` via lints; Cargo.lock committed.
 - `P1-03`: TOML config in `atlas-core::config`: defaults for missing file, `[logging].level` and `[protocol].max_message_bytes`, strict unknown-field rejection, case-insensitive levels, bounds 256..=1048576 bytes. 9 passing tests in `crates/atlas-core/tests/config.rs`.
 - `P1-04`: JSON structured logging via tracing-subscriber to stderr, with line-buffered secret redaction in `atlas-core::logging` (JSON fields, key/value pairs, Authorization/Bearer, URL credentials, token prefixes). 4 integration tests plus a rule-compilation unit test pass.
+- `P1-05`: XDG path resolver in `atlas-core::paths` (config/data/state/runtime under `atlas/`, reject relative paths, symlink/non-directory refusal, 0700 dirs, 0600 files) and `atlas_memory::Database` using bundled SQLite with `PRAGMA user_version` migrations, foreign keys, busy timeout, atomic rollback on migration failure. 7 path tests and 6 memory tests pass.
+- `P1-06`: migration `0001_initial.sql` creates `messages`, `facts`, `corrections`, `audit` (append-only triggers), `approvals`, `grants`, `routines`, `tasks`, `usage`, and `skills` with constraints/indexes; integration test verifies tables and enforcement.
 - Researched current crate versions: tokio 1.55.0, tokio-util 0.7.20, rusqlite 0.44.0, serde 1.0.230, serde_json 1.0.157, toml 1.2.3+spec-1.1.0, tracing 0.1.45, tracing-subscriber 0.3.24, regex 1.13.2, thiserror 2.0.21, clap 4.6.10, nix 0.32.0.
 
 ## Next
