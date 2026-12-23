@@ -28,4 +28,6 @@ pub enum ProviderError {
     InvalidToolArguments { message: String },
     #[error("request was cancelled")]
     Cancelled,
+    #[error("{provider} request timed out")]
+    Timeout { provider: &'static str },
 }

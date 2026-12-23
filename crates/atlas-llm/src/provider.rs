@@ -1,6 +1,7 @@
 //! The common interface implemented by every model provider.
 
 use std::pin::Pin;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::{Stream, StreamExt};
@@ -8,6 +9,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::ProviderError;
 use crate::types::{CompletionRequest, CompletionResponse, StreamEvent};
+
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[async_trait]
 pub trait Provider: Send + Sync {

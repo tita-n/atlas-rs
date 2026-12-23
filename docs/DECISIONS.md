@@ -138,4 +138,13 @@ cancellation immediately resolves to `ProviderError::Cancelled` and drops the
 underlying HTTP body. The non-cancellable methods remain convenience wrappers
 over fresh tokens.
 
+## D017 — Request timeout semantics
+
+Both providers default to a 120 second request timeout, configurable through
+`with_timeout`. A non-streaming completion times out over the entire operation
+(connect, headers, and body). For streaming, the timeout bounds both stream
+startup and the idle gap between chunks, so long-running but active streams are
+not cut off. Timeout returns `ProviderError::Timeout { provider }` and drops
+the response body.
+
 

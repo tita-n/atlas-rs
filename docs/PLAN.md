@@ -55,7 +55,7 @@ until that check is actually performed.
 - [x] `P2-02` Streaming support in both providers.
 - [x] `P2-03` Tool calls assembled from streamed fragments.
 - [x] `P2-04` Cancellation support for in-flight requests.
-- [ ] `P2-05` Request timeouts.
+- [x] `P2-05` Request timeouts.
 - [ ] `P2-06` Retries with backoff.
 - [ ] `P2-07` models.dev integration for providers, context size, and price; cache with daily refresh.
 - [ ] `P2-08` Setup asks only for an API key; custom base URL allowed.

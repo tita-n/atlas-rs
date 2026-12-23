@@ -1,5 +1,7 @@
 //! OpenAI-compatible chat completions provider.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -9,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::ProviderError;
 use crate::provider::{
     api_error_message, build_http_client, normalize_base_url, Provider, ProviderStream,
+    DEFAULT_REQUEST_TIMEOUT,
 };
 use crate::sse::{SseDecoder, SseEvent};
 use crate::types::{
@@ -22,6 +25,7 @@ pub struct OpenAiProvider {
     client: reqwest::Client,
     base_url: String,
     api_key: String,
+    request_timeout: Duration,
 }
 
 impl OpenAiProvider {
@@ -33,11 +37,17 @@ impl OpenAiProvider {
             client: build_http_client()?,
             base_url: normalize_base_url(&base_url.into())?,
             api_key: api_key.into(),
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         })
     }
 
     pub fn with_default_url(api_key: impl Into<String>) -> Result<Self, ProviderError> {
         Self::new(OPENAI_DEFAULT_BASE_URL, api_key)
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
     }
 
     fn request_body(request: &CompletionRequest, streaming: bool) -> serde_json::Value {
@@ -123,9 +133,11 @@ impl Provider for OpenAiProvider {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
+        let timeout = self.request_timeout;
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(ProviderError::Cancelled),
+            _ = tokio::time::sleep(timeout) => Err(ProviderError::Timeout { provider: "openai" }),
             result = async {
                 let response = self.send(&request, false).await?;
                 let text = response.text().await?;
@@ -142,9 +154,11 @@ impl Provider for OpenAiProvider {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
+        let timeout = self.request_timeout;
         let response = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            _ = tokio::time::sleep(timeout) => return Err(ProviderError::Timeout { provider: "openai" }),
             result = self.send(&request, true) => result?,
         };
         let byte_stream = response.bytes_stream();
@@ -160,6 +174,10 @@ impl Provider for OpenAiProvider {
                     biased;
                     _ = stream_cancel.cancelled() => {
                         yield Err(ProviderError::Cancelled);
+                        return;
+                    }
+                    _ = tokio::time::sleep(timeout) => {
+                        yield Err(ProviderError::Timeout { provider: "openai" });
                         return;
                     }
                     next = bytes.next() => next,
