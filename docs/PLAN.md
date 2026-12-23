@@ -59,7 +59,7 @@ until that check is actually performed.
 - [x] `P2-06` Retries with backoff.
 - [x] `P2-07` models.dev integration for providers, context size, and price; cache with daily refresh.
 - [x] `P2-08` Setup asks only for an API key; custom base URL allowed.
-- [ ] `P2-09` Separate reasoning fields and all reasoning-tag forms (`<think>` blocks, unclosed blocks, lone closing tag, tags split across chunks) removed from anything shown or spoken.
+- [x] `P2-09` Separate reasoning fields and all reasoning-tag forms (`<think>` blocks, unclosed blocks, lone closing tag, tags split across chunks) removed from anything shown or spoken.
 - [ ] `P2-10` Reasoning-only replies are retried and never shown.
 - [ ] `P2-11` Every request carries the instruction that the assistant is Atlas.
 - [ ] `P2-12` Fallback to another provider or local model on network failure.
