@@ -1,0 +1,38 @@
+# Atlas Rust Decisions
+
+## D001 — Separate workspace for the Rust implementation
+
+The old TypeScript repository (`/home/titan/atlas`, including its sandbox
+branch and `tools/sandbox-matrix`) is treated as read-only reference per
+working rule 13. The Rust implementation lives in `/home/titan/atlas-rust`.
+
+## D002 — Start with Phase 1 crates only
+
+No empty or placeholder crates are created. The workspace starts with crates
+that have real Phase 1 responsibilities and tests. Other crates from the
+architecture table are added when their phase begins, so no stub or fake
+success path is introduced.
+
+## D003 — Toolchain
+
+Installed Rust stable 1.100.1 with `rustup` (minimal profile) because neither
+`rustc` nor `cargo` was installed on the host. Commands are run with
+`$HOME/.cargo/bin` on `PATH`.
+
+## D004 — Unsafe code
+
+Do not use `unsafe` by default. If a system call needed for a security boundary
+is unavailable through a safe wrapper, document the exact reason and safety
+argument here before adding it.
+
+## D005 — SQLite
+
+Use `rusqlite` with its bundled SQLite feature so the daemon does not depend on
+a system `sqlite3` development package. Migrations are embedded in
+`atlas-memory` and tracked with `PRAGMA user_version`.
+
+## D006 — Destructive-test policy
+
+No destructive host commands are run as part of this build. If destructive
+security tests are added, they must run only in a disposable container/VM and
+must pass through a guard that refuses the real home and real repository.
