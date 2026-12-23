@@ -56,7 +56,7 @@ until that check is actually performed.
 - [x] `P2-03` Tool calls assembled from streamed fragments.
 - [x] `P2-04` Cancellation support for in-flight requests.
 - [x] `P2-05` Request timeouts.
-- [ ] `P2-06` Retries with backoff.
+- [x] `P2-06` Retries with backoff.
 - [ ] `P2-07` models.dev integration for providers, context size, and price; cache with daily refresh.
 - [ ] `P2-08` Setup asks only for an API key; custom base URL allowed.
 - [ ] `P2-09` Separate reasoning fields and all reasoning-tag forms (`<think>` blocks, unclosed blocks, lone closing tag, tags split across chunks) removed from anything shown or spoken.

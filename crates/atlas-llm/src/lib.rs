@@ -5,6 +5,7 @@ mod assembler;
 mod error;
 mod openai;
 mod provider;
+mod retry;
 mod sse;
 mod types;
 
@@ -13,6 +14,7 @@ pub use assembler::{collect_stream, StreamAssembler};
 pub use error::ProviderError;
 pub use openai::{OpenAiProvider, OPENAI_DEFAULT_BASE_URL};
 pub use provider::{Provider, ProviderStream, DEFAULT_REQUEST_TIMEOUT};
+pub use retry::{RetryPolicy, RetryingProvider};
 pub use tokio_util::sync::CancellationToken;
 pub use types::{
     CompletionRequest, CompletionResponse, FinishReason, Message, Role, StreamEvent, ToolCall,

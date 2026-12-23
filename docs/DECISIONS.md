@@ -147,4 +147,14 @@ startup and the idle gap between chunks, so long-running but active streams are
 not cut off. Timeout returns `ProviderError::Timeout { provider }` and drops
 the response body.
 
+## D018 — Retry policy
+
+`RetryingProvider` wraps any `Provider` and retries only transient failures:
+HTTP 408, 429, 5xx, transport errors, and request timeouts. Client errors,
+cancellation, and malformed responses are returned immediately. Backoff is
+exponential from the configured initial delay, capped at the configured maximum,
+and cancellation interrupts both the attempt and the wait. Retries apply to
+stream setup; once a stream has yielded data, mid-stream failures are surfaced
+without replay.
+
 
