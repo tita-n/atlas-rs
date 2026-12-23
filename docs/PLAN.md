@@ -31,7 +31,7 @@ until that check is actually performed.
 - [ ] `ARCH-06` XDG config/data/state paths live under `atlas/`; directories are 0700 and files 0600.
 - [ ] `ARCH-07` Exactly one function executes tool calls: `guard.check()`, run, `audit.record()`; no other path may spawn processes or write files for the model.
 - [ ] `ARCH-08` Add a test that fails if process spawning appears outside the allowed modules.
-- [ ] `ARCH-09` Define assistant states `Idle`, `Listening`, `Thinking`, `Acting`, `AwaitingApproval`, `Speaking`, `Muted`, `Offline`, `Error`; define and test legal transitions.
+- [x] `ARCH-09` Define assistant states `Idle`, `Listening`, `Thinking`, `Acting`, `AwaitingApproval`, `Speaking`, `Muted`, `Offline`, `Error`; define and test legal transitions.
 - [ ] `ARCH-10` TUI and voice both react to the assistant state/events.
 
 ## Phase 1: Foundation
