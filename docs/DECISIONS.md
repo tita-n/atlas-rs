@@ -158,3 +158,13 @@ stream setup; once a stream has yielded data, mid-stream failures are surfaced
 without replay.
 
 
+
+## D019 — models.dev catalog and cache
+
+`atlas-llm::ModelCatalogClient` fetches the models.dev JSON catalog and parses
+provider metadata (API base, env vars, docs), model context/output limits, and
+USD-per-million-token prices. The raw catalog is cached as a private 0600 file
+under `$XDG_CACHE_HOME/atlas/models.dev.json` (default `~/.cache/atlas`) with a
+24-hour refresh interval. Fresh cache entries avoid network access; stale
+entries refresh, with a valid stale cache reused if refresh fails. Symlinked
+cache paths are refused via the shared `atlas-core` path guard.

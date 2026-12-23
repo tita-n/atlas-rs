@@ -10,6 +10,7 @@ fn temp_paths(root: &std::path::Path) -> AtlasPaths {
         home: Some(root.join("home")),
         xdg_config_home: Some(root.join("config")),
         xdg_data_home: Some(root.join("data")),
+        xdg_cache_home: Some(root.join("cache")),
         xdg_state_home: Some(root.join("state")),
         xdg_runtime_dir: Some(root.join("runtime")),
     })

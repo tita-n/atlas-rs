@@ -12,6 +12,7 @@ pub struct XdgEnv {
     pub home: Option<PathBuf>,
     pub xdg_config_home: Option<PathBuf>,
     pub xdg_data_home: Option<PathBuf>,
+    pub xdg_cache_home: Option<PathBuf>,
     pub xdg_state_home: Option<PathBuf>,
     pub xdg_runtime_dir: Option<PathBuf>,
 }
@@ -28,6 +29,7 @@ impl XdgEnv {
             home: non_empty("HOME"),
             xdg_config_home: non_empty("XDG_CONFIG_HOME"),
             xdg_data_home: non_empty("XDG_DATA_HOME"),
+            xdg_cache_home: non_empty("XDG_CACHE_HOME"),
             xdg_state_home: non_empty("XDG_STATE_HOME"),
             xdg_runtime_dir: non_empty("XDG_RUNTIME_DIR"),
         }
@@ -38,6 +40,7 @@ impl XdgEnv {
 pub struct AtlasPaths {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
+    pub cache_dir: PathBuf,
     pub state_dir: PathBuf,
     pub runtime_dir: PathBuf,
 }
@@ -60,6 +63,12 @@ impl AtlasPaths {
             env.home.as_deref(),
             ".local/share",
         )?;
+        let cache_dir = base_dir(
+            "XDG_CACHE_HOME",
+            env.xdg_cache_home.as_deref(),
+            env.home.as_deref(),
+            ".cache",
+        )?;
         let state_dir = base_dir(
             "XDG_STATE_HOME",
             env.xdg_state_home.as_deref(),
@@ -75,6 +84,7 @@ impl AtlasPaths {
         Ok(Self {
             config_dir,
             data_dir,
+            cache_dir,
             state_dir,
             runtime_dir: runtime.join(APP_NAME),
         })
@@ -88,6 +98,10 @@ impl AtlasPaths {
         self.data_dir.join("atlas.db")
     }
 
+    pub fn model_catalog_file(&self) -> PathBuf {
+        self.cache_dir.join("models.dev.json")
+    }
+
     pub fn socket_file(&self) -> PathBuf {
         self.runtime_dir.join("daemon.sock")
     }
@@ -97,6 +111,7 @@ impl AtlasPaths {
         for dir in [
             &self.config_dir,
             &self.data_dir,
+            &self.cache_dir,
             &self.state_dir,
             &self.runtime_dir,
         ] {

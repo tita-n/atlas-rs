@@ -17,6 +17,7 @@ fn private_env(root: &std::path::Path) -> XdgEnv {
         home: Some(root.join("home")),
         xdg_config_home: Some(root.join("config")),
         xdg_data_home: Some(root.join("data")),
+        xdg_cache_home: Some(root.join("cache")),
         xdg_state_home: Some(root.join("state")),
         xdg_runtime_dir: Some(root.join("runtime")),
     }
@@ -28,6 +29,7 @@ fn resolves_defaults_under_home_and_runtime() {
         home: Some(PathBuf::from("/home/alice")),
         xdg_config_home: None,
         xdg_data_home: None,
+        xdg_cache_home: None,
         xdg_state_home: None,
         xdg_runtime_dir: Some(PathBuf::from("/run/user/1000")),
     };
@@ -37,6 +39,7 @@ fn resolves_defaults_under_home_and_runtime() {
         paths.data_dir,
         PathBuf::from("/home/alice/.local/share/atlas")
     );
+    assert_eq!(paths.cache_dir, PathBuf::from("/home/alice/.cache/atlas"));
     assert_eq!(
         paths.state_dir,
         PathBuf::from("/home/alice/.local/state/atlas")
@@ -44,6 +47,10 @@ fn resolves_defaults_under_home_and_runtime() {
     assert_eq!(paths.runtime_dir, PathBuf::from("/run/user/1000/atlas"));
     assert_eq!(paths.config_file(), paths.config_dir.join("config.toml"));
     assert_eq!(paths.database_file(), paths.data_dir.join("atlas.db"));
+    assert_eq!(
+        paths.model_catalog_file(),
+        paths.cache_dir.join("models.dev.json")
+    );
     assert_eq!(paths.socket_file(), paths.runtime_dir.join("daemon.sock"));
 }
 
@@ -53,12 +60,14 @@ fn honors_explicit_xdg_bases() {
         home: Some(PathBuf::from("/home/alice")),
         xdg_config_home: Some(PathBuf::from("/tmp/cfg")),
         xdg_data_home: Some(PathBuf::from("/tmp/dat")),
+        xdg_cache_home: Some(PathBuf::from("/tmp/cache")),
         xdg_state_home: Some(PathBuf::from("/tmp/st")),
         xdg_runtime_dir: Some(PathBuf::from("/tmp/run")),
     };
     let paths = AtlasPaths::resolve(&env).expect("explicit bases resolve");
     assert_eq!(paths.config_dir, PathBuf::from("/tmp/cfg/atlas"));
     assert_eq!(paths.data_dir, PathBuf::from("/tmp/dat/atlas"));
+    assert_eq!(paths.cache_dir, PathBuf::from("/tmp/cache/atlas"));
     assert_eq!(paths.state_dir, PathBuf::from("/tmp/st/atlas"));
     assert_eq!(paths.runtime_dir, PathBuf::from("/tmp/run/atlas"));
 }
@@ -78,6 +87,7 @@ fn requires_runtime_dir_and_home_when_needed() {
         home: None,
         xdg_config_home: None,
         xdg_data_home: Some(PathBuf::from("/tmp/data")),
+        xdg_cache_home: Some(PathBuf::from("/tmp/cache")),
         xdg_state_home: Some(PathBuf::from("/tmp/state")),
         xdg_runtime_dir: Some(PathBuf::from("/tmp/runtime")),
     };
@@ -126,6 +136,7 @@ fn creates_private_directories_and_tightens_existing_modes() {
     for dir in [
         &paths.config_dir,
         &paths.data_dir,
+        &paths.cache_dir,
         &paths.state_dir,
         &paths.runtime_dir,
     ] {
