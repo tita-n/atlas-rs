@@ -45,7 +45,7 @@ until that check is actually performed.
 - [x] `P1-07` Daemon starts, owns state, serves the socket, and shuts down cleanly.
 - [x] `P1-08` Socket protocol is versioned JSON with framing, size limits, and malformed-message tests.
 - [x] `P1-09` Daemon rejects other-user socket peers using kernel peer credentials.
-- [ ] `P1-10` `atlas` CLI connects to the daemon as a client with status and daemon commands.
+- [x] `P1-10` `atlas` CLI connects to the daemon as a client with status and daemon commands.
 - [ ] `P1-11` systemd user service unit is provided and installable.
 - [ ] `P1-12` Proof: service starts, survives restart, and a client connects; evidence recorded.
 

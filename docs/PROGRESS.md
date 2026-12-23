@@ -26,9 +26,8 @@
 
 ## Next
 
-1. P1-10 CLI client (`atlas status`, `ping`, `daemon status|stop`) with tests.
-2. P1-02 CI workflow, P1-11 systemd unit/installer, P1-12 Phase 1 proof with real service start/restart/client connection.
-3. Report Phase 1, then begin Phase 2 models crate.
+1. P1-02 CI workflow, P1-11 systemd unit/installer, P1-12 Phase 1 proof with real service start/restart/client connection.
+2. Report Phase 1, then begin Phase 2 models crate.
 
 ## How to run
 

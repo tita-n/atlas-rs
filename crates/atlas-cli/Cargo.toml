@@ -23,4 +23,6 @@ tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+atlas-daemon = { path = "../atlas-daemon" }
+atlas-memory = { path = "../atlas-memory" }
 tempfile.workspace = true

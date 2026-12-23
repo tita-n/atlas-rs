@@ -66,6 +66,8 @@ name = "atlas-cli"
 version = "0.1.0"
 dependencies = [
  "atlas-core",
+ "atlas-daemon",
+ "atlas-memory",
  "clap",
  "futures-util",
  "serde_json",
