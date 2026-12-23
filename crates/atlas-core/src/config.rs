@@ -7,6 +7,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::paths::ensure_private_file;
+
 pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 64 * 1024;
 pub const MIN_MESSAGE_BYTES: usize = 256;
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
@@ -17,6 +19,8 @@ pub struct Config {
     pub logging: LoggingConfig,
     #[serde(default)]
     pub protocol: ProtocolConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderConfig>,
 }
 
 impl Config {
@@ -29,8 +33,14 @@ impl Config {
 
     /// Load configuration from `path`. A missing file means defaults.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let input = match fs::read_to_string(path) {
-            Ok(input) => input,
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(ConfigError::UnsafePath {
+                    path: path.to_path_buf(),
+                    message: "refusing symlinked Atlas config file".to_owned(),
+                });
+            }
+            Ok(_) => {}
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default());
             }
@@ -40,8 +50,28 @@ impl Config {
                     source,
                 });
             }
-        };
+        }
+        let input = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
         Self::from_toml_str(&input)
+    }
+
+    /// Validate and write configuration with private file permissions.
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        self.validate()?;
+        let encoded =
+            toml::to_string_pretty(self).map_err(|source| ConfigError::Serialize { source })?;
+        ensure_private_file(path).map_err(|error| ConfigError::UnsafePath {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        })?;
+        fs::write(path, encoded).map_err(|source| ConfigError::Write {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok(())
     }
 
     /// Check semantic constraints that serde alone cannot express.
@@ -53,6 +83,9 @@ impl Config {
                     "protocol.max_message_bytes must be between {MIN_MESSAGE_BYTES} and {MAX_MESSAGE_BYTES}, got {limit}"
                 ),
             });
+        }
+        if let Some(provider) = &self.provider {
+            provider.validate()?;
         }
         Ok(())
     }
@@ -68,12 +101,14 @@ impl<'de> Deserialize<'de> for Config {
         struct RawConfig {
             logging: LoggingConfig,
             protocol: ProtocolConfig,
+            provider: Option<ProviderConfig>,
         }
 
         let raw = RawConfig::deserialize(deserializer)?;
         Ok(Self {
             logging: raw.logging,
             protocol: raw.protocol,
+            provider: raw.provider,
         })
     }
 }
@@ -104,6 +139,74 @@ impl Default for ProtocolConfig {
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
         }
     }
+}
+
+/// Supported model provider wire protocols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    Openai,
+    Anthropic,
+}
+
+impl ProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Openai => "openai",
+            Self::Anthropic => "anthropic",
+        }
+    }
+}
+
+impl fmt::Display for ProviderKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Configured model provider credentials and optional custom endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderConfig {
+    pub kind: ProviderKind,
+    pub api_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
+impl ProviderConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.api_key.trim().is_empty() {
+            return Err(ConfigError::Invalid {
+                message: "provider.api_key must not be empty".to_owned(),
+            });
+        }
+        if self.api_key.chars().any(char::is_control) {
+            return Err(ConfigError::Invalid {
+                message: "provider.api_key must not contain control characters".to_owned(),
+            });
+        }
+        if let Some(base_url) = &self.base_url {
+            validate_base_url(base_url).map_err(|reason| ConfigError::Invalid {
+                message: format!("provider.base_url {reason}"),
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_base_url(raw: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(raw).map_err(|error| format!("is not a valid URL: {error}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("scheme must be http or https".to_owned());
+    }
+    if parsed.host_str().is_none() {
+        return Err("must include a host".to_owned());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("must not include a query or fragment".to_owned());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -186,4 +289,17 @@ pub enum ConfigError {
     },
     #[error("invalid configuration: {message}")]
     Invalid { message: String },
+    #[error("unsafe configuration path {path:?}: {message}")]
+    UnsafePath { path: PathBuf, message: String },
+    #[error("failed to serialize configuration: {source}")]
+    Serialize {
+        #[source]
+        source: toml::ser::Error,
+    },
+    #[error("failed to write config file {path}: {source}")]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 }

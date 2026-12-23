@@ -101,3 +101,104 @@ fn unreadable_configuration_path_is_an_error() {
     let error = Config::load(dir.path()).expect_err("directory path cannot be read as a file");
     assert!(matches!(error, ConfigError::Read { .. }));
 }
+
+#[test]
+fn provider_config_round_trips_with_optional_base_url() {
+    let config = Config::from_toml_str(
+        "[provider]\nkind = \"anthropic\"\napi_key = \"sk-ant-test\"\nbase_url = \"https://example.test/v1\"\n",
+    )
+    .expect("provider config parses");
+    let provider = config.provider.as_ref().expect("provider section");
+    assert_eq!(provider.kind.as_str(), "anthropic");
+    assert_eq!(provider.api_key, "sk-ant-test");
+    assert_eq!(
+        provider.base_url.as_deref(),
+        Some("https://example.test/v1")
+    );
+
+    let encoded = toml::to_string_pretty(&config).expect("config serializes");
+    let decoded = Config::from_toml_str(&encoded).expect("config round trips");
+    assert_eq!(decoded, config);
+
+    let no_base = Config::from_toml_str("[provider]\nkind = \"openai\"\napi_key = \"sk-test\"\n")
+        .expect("provider without base url parses");
+    assert_eq!(no_base.provider.expect("provider").base_url, None);
+
+    let default_encoded = toml::to_string_pretty(&Config::default()).expect("defaults serialize");
+    assert!(
+        !default_encoded.contains("[provider]"),
+        "unconfigured provider should be omitted: {default_encoded}"
+    );
+}
+
+#[test]
+fn rejects_invalid_provider_configuration() {
+    for (input, needle) in [
+        (
+            "[provider]\nkind = \"openai\"\napi_key = \"   \"\n",
+            "api_key",
+        ),
+        (
+            "[provider]\nkind = \"openai\"\napi_key = \"sk-test\"\nbase_url = \"ftp://example.test/v1\"\n",
+            "base_url",
+        ),
+        (
+            "[provider]\nkind = \"openai\"\napi_key = \"sk-test\"\nbase_url = \"https://example.test/v1?x=1\"\n",
+            "base_url",
+        ),
+        (
+            "[provider]\nkind = \"openai\"\napi_key = \"line\\nbreak\"\n",
+            "api_key",
+        ),
+        (
+            "[provider]\nkind = \"bogus\"\napi_key = \"sk-test\"\n",
+            "kind",
+        ),
+    ] {
+        let error = Config::from_toml_str(input).expect_err("invalid provider config must fail");
+        assert!(
+            error.to_string().to_lowercase().contains(needle),
+            "error for {input:?} should mention {needle}: {error}"
+        );
+    }
+}
+
+#[test]
+fn saves_config_privately_and_rejects_symlinks() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    let mut config = Config::from_toml_str("[logging]\nlevel = \"debug\"\n").expect("config");
+    config.provider = Some(atlas_core::config::ProviderConfig {
+        kind: atlas_core::config::ProviderKind::Openai,
+        api_key: "sk-saved".to_owned(),
+        base_url: Some("https://example.test/v1".to_owned()),
+    });
+    config.save(&path).expect("save config");
+    let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "config with API key must be private");
+    let loaded = Config::load(&path).expect("load saved config");
+    assert_eq!(loaded, config);
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("loosen");
+    config.save(&path).expect("resave config");
+    let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "existing loose config must be tightened");
+
+    let target = dir.path().join("target.toml");
+    fs::write(&target, "[logging]\nlevel = \"warn\"\n").expect("target");
+    let link = dir.path().join("linked.toml");
+    symlink(&target, &link).expect("symlink");
+    let error = config
+        .save(&link)
+        .expect_err("symlink config must be refused");
+    assert!(
+        error.to_string().contains("symlink"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        fs::read_to_string(&target).expect("target contents"),
+        "[logging]\nlevel = \"warn\"\n"
+    );
+}

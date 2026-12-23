@@ -168,3 +168,15 @@ under `$XDG_CACHE_HOME/atlas/models.dev.json` (default `~/.cache/atlas`) with a
 24-hour refresh interval. Fresh cache entries avoid network access; stale
 entries refresh, with a valid stale cache reused if refresh fails. Symlinked
 cache paths are refused via the shared `atlas-core` path guard.
+
+## D020 — Setup and provider configuration
+
+Setup is `atlas setup`. It writes an optional `[provider]` section in
+`config.toml` with `kind`, `api_key`, and optional `base_url`; config files are
+saved mode 0600 and symlinked config paths are refused on load and save. The
+only prompt is for the API key; terminal input is masked through rpassword.
+`--provider openai|anthropic` selects the protocol explicitly, otherwise keys
+prefixed `sk-ant-` infer Anthropic and all others default to OpenAI.
+`--base-url` permits self-hosted or proxy endpoints, validated as http/https
+with a host and no query or fragment. Existing logging/protocol settings are
+preserved when setup updates the file.
