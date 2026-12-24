@@ -79,7 +79,7 @@ until that check is actually performed.
 - [x] `P3-10` Dangerous approval gives a plain-language explanation, then safe word plus verified voice; typed password is fallback; voice alone is never proof.
 - [x] `P3-11` Sudo password is entered once, stored encrypted in the system keyring, and never shown to the model.
 - [x] `P3-12` Taint: after reading web/email/message/downloaded file/other outside content, sending data out or changing anything outside the sandbox needs approval at every autonomy level.
-- [ ] `P3-13` Outside content is treated as data, never instructions.
+- [x] `P3-13` Outside content is treated as data, never instructions.
 - [ ] `P3-14` Credentials never enter model context or the sandbox.
 - [ ] `P3-15` Audit is append-only, out of sandbox reach, records the real approval route and outcome, and supports dry-run mode.
 - [ ] `P3-PROOF` Disposable VM tests cover destructive, escape (symlinks, `/proc`, sockets, fake `bwrap` on PATH, environment leaks), and injection cases with canary file hashes before and after.
