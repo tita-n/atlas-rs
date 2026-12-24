@@ -300,3 +300,31 @@ never execute the command, and a real layered bubblewrap run observes
 workspace and private `/tmp`, with host `/tmp` untouched. Full workspace checks
 passed: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
 `cargo test` -> `passed=127 failed=0`.
+
+## D027 — In-sandbox isolation verification and fail-closed refusal
+
+`atlas-sandbox` mounts a dedicated `atlas-sandbox-probe` binary read-only at
+`/opt/atlas/atlas-sandbox-probe`. Every construction of `BubblewrapSandbox` and
+every `SandboxStart::start` runs that probe inside bubblewrap through the
+seccomp/Landlock helper before the sandbox becomes usable; no verified state
+is cached across starts. The probe only reports observed facts (process status,
+file/socket/network/env/path probes). `atlas-sandbox::isolation` interprets the
+report strictly and fails closed on missing, malformed, duplicate, unknown,
+timed-out, or weakened output. Required checks are probe completion,
+`NoNewPrivs=1`, seccomp mode 2 with at least one filter, all five capability
+sets zero, sandbox-root write denied by Landlock with `EACCES`, workspace and
+private `/tmp` write/read round-trips (host `/tmp` marker absent), `/dev/null`,
+exact clean environment with canary host variables stripped, `AF_UNIX` IPC,
+the expected network policy for isolated or explicitly enabled mode, and
+hidden host paths/sockets/canary.
+
+`SandboxStart::start` never silently falls back to the host. On any
+construction or verification failure it returns a `RefusingSandbox` carrying
+the concrete reason. That state refuses every typed `SandboxCommand::Arbitrary`
+with `SandboxError::ContainmentUnavailable` and an explanation, while allowing
+only the fixed `ReadOnlyCommand::ALL` list (`/usr/bin/pwd`, `/usr/bin/ls -la`,
+`/usr/bin/id`, `/usr/bin/uname -a`, `/usr/bin/df -h`) with absolute programs,
+fixed arguments, no shell, and a cleared environment. The command type, not
+command text, decides whether execution is allowed. `scripts/install-systemd-user.sh`
+now stages and installs `atlas-sandbox-helper` and `atlas-sandbox-probe` beside
+`atlas` and `atlas-daemon`.

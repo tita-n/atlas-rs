@@ -51,7 +51,7 @@ if [[ "$build" -eq 1 ]]; then
     (cd "$repo_root" && cargo build --release --locked --bins)
 fi
 
-for binary in atlas atlas-daemon; do
+for binary in atlas atlas-daemon atlas-sandbox-helper atlas-sandbox-probe; do
     if [[ ! -x "$repo_root/target/release/$binary" ]]; then
         echo "install-systemd-user.sh: missing binary $repo_root/target/release/$binary (run without --no-build)" >&2
         exit 1
@@ -62,13 +62,15 @@ install -d -m 0700 "$bin_dir"
 install -d "$unit_dir"
 install -m 0755 "$repo_root/target/release/atlas" "$bin_dir/atlas"
 install -m 0755 "$repo_root/target/release/atlas-daemon" "$bin_dir/atlas-daemon"
+install -m 0755 "$repo_root/target/release/atlas-sandbox-helper" "$bin_dir/atlas-sandbox-helper"
+install -m 0755 "$repo_root/target/release/atlas-sandbox-probe" "$bin_dir/atlas-sandbox-probe"
 
 unit_source="$repo_root/packaging/systemd/atlas-daemon.service"
 unit_destination="$unit_dir/atlas-daemon.service"
 if [[ -n "$staging_root" ]]; then
     sed "s|%h/.local/bin|$bin_dir|g" "$unit_source" > "$unit_destination"
     chmod 0644 "$unit_destination"
-    echo "staged atlas and atlas-daemon in $bin_dir"
+    echo "staged atlas binaries in $bin_dir"
     echo "staged systemd user unit in $unit_destination"
     exit 0
 fi
