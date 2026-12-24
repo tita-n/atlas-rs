@@ -75,7 +75,7 @@ until that check is actually performed.
 - [x] `P3-06` Grants are given once, listed, and revocable; a free-form root command is shown in full and approved each time.
 - [x] `P3-07` Autonomy levels: confirm-all (default), scoped (approve a task scope once), unattended.
 - [x] `P3-08` Lowering autonomy shows a red warning and requires typed confirmation; setting is stored tamper-evidently.
-- [ ] `P3-09` Hard floor always asks for: wiping disks or home, editing guard/broker/audit data, applying self-changes, turning off containment.
+- [x] `P3-09` Hard floor always asks for: wiping disks or home, editing guard/broker/audit data, applying self-changes, turning off containment.
 - [ ] `P3-10` Dangerous approval gives a plain-language explanation, then safe word plus verified voice; typed password is fallback; voice alone is never proof.
 - [ ] `P3-11` Sudo password is entered once, stored encrypted in the system keyring, and never shown to the model.
 - [ ] `P3-12` Taint: after reading web/email/message/downloaded file/other outside content, sending data out or changing anything outside the sandbox needs approval at every autonomy level.

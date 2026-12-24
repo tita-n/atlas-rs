@@ -498,3 +498,34 @@ passed) covers the real CLI default/status, failing wrong/missing phrases,
 successful lowering and raising, distinct phrases, red warnings, file modes,
 and tampered-status fallback. Full workspace checks passed: `cargo fmt --check`,
 `cargo clippy --all-targets -- -D warnings`, `cargo test` -> `passed=162 failed=0`.
+
+## D033 — Hard floor as typed actions, resolved paths, and pre-autonomy gate
+
+The hard floor is modeled as a closed typed `HardFloorAction` enum rather than
+matching command text: `Ordinary`, `WipeDisk { device }`, `WipePaths { targets }`,
+`EditSafetyData { component }` for `SafetyComponent::{Guard, Broker, Audit}`,
+`ApplySelfChange`, and `DisableContainment`. `HardFloorContext` requires a
+non-empty absolute home path.
+
+Path wipes are classified by resolving each target, not by comparing strings.
+Resolution canonicalizes (`fs::canonicalize`) the deepest existing prefix so
+symlinks on any existing part are followed, then lexically normalizes the
+remaining components including `.` and `..`; configured home is resolved the
+same way. A target triggers `DiskOrHomeWipe` when the resolved path is `/`, equals
+home, or is an ancestor of home (component-wise `home.starts_with(target)`).
+Targets that are empty, relative, or fail resolution (including symlink loops
+and permission errors) fail closed onto the floor. `fs::canonicalize` is only
+allowed to walk up on `NotFound`; any other error is treated as unresolvable.
+Descendants and siblings, including `/home/tester2` versus `/home/tester`, stay
+ordinary.
+
+`gate_with_hard_floor` evaluates `hard_floor_verdict` before calling autonomy
+`decide`: any floor action returns `Ask` with `GateReason::HardFloor(kind)` at
+every autonomy level, regardless of whether the action was assessed ordinary or
+scoped-approved. Non-floor actions delegate unchanged to `decide` with
+`GateReason::Autonomy(reason)`. Every floor action also carries a plain-language
+explanation and `Display` text. Tests in `crates/atlas-guard/tests/hard_floor.rs`
+(4 passed) prove all categories and levels, non-floor delegation, symlink/dot-dot/
+root/home resolution, component-wise boundaries, nested lists, fail-closed loop,
+and context validation. Full workspace checks: `cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings`, `cargo test` -> `passed=166 failed=0`.

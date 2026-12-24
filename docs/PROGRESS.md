@@ -3,7 +3,7 @@
 ## Current state
 
 - Phase 1: complete; all P1 checkboxes and ARCH-05/06/09 are ticked.
-- Next: Phase 3 (Guard and containment) per SPEC/PLAN; P3-01 through P3-08 done, continuing with P3-09.
+- Next: Phase 3 (Guard and containment) per SPEC/PLAN; P3-01 through P3-09 done, continuing with P3-10.
 - Session start: read `docs/SPEC.md`, `docs/PLAN.md`, and `docs/PROGRESS.md` before touching code.
 - New Rust workspace: `/home/titan/atlas-rust` (separate from the read-only TypeScript repo).
 - Toolchain: rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1 (3acc79c0f 2026-11-05).
@@ -54,6 +54,9 @@
 - `P3-08`: added `LevelDescription`/`describe_level`/`confirmation_phrase_for` in `atlas-guard::autonomy` with plain-language risk text, friction flags, distinct exact phrases (`I ACCEPT SCOPED APPROVAL`, `I ACCEPT UNATTENDED`), and ANSI red `red_warning()` output. Added `atlas-guard::autonomy_store::AutonomyStore` with atomic private (0600) files at `AtlasPaths::autonomy_file()`/`autonomy_evidence_file()`: `autonomy.json` stores the validated level plus change time and `autonomy.sha256` stores the SHA-256 hex digest (ring) of its exact bytes, written evidence-first to fail safe on interruption; symlinked/non-regular targets are preflighted and refused without touching them. `set_level` reads the effective level fresh from disk, returns `ConfirmationRequired` with the red warning and phrase (writing nothing) when lowering without confirmation, rejects mismatches with `ConfirmationMismatch`, applies only the exact phrase, and applies raising/same levels without friction. `status()` verifies files every time: missing storage is `Default` (confirm-all), while missing evidence, digest mismatch, corrupt/unknown-field JSON, negative times, symlinks, or evidence-without-settings report `EvidenceState::Tampered` and fail safe to confirm-all. Added `atlas autonomy status` and `atlas autonomy set <confirm-all|scoped|unattended>`: status prints the effective level and a red tamper warning; set shows the red ANSI warning, prompts for the exact phrase on lowering (stripped only of line endings), and refuses missing/wrong/EOF confirmation with no write, while raising requires no input. `crates/atlas-guard/tests/autonomy_store.rs` (3 passed) proves ceremony/red warning, phrases, persistence, 0600 modes, raising/same, digest tampering/removal, corrupt JSON, unknown fields, orphan evidence, tampered-lowering still needing ceremony, and symlink refusal with untouched targets. `crates/atlas-cli/tests/autonomy.rs` (3 passed) exercises the real binary for default status, red warning, wrong/missing/wrong-level phrases, typed lowering, raising without stdin, distinct phrases, file modes, and tampered fallback. Full workspace checks passed: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` -> `passed=162 failed=0`.
 
 
+- `P3-09`: added `atlas-guard::hard_floor` with typed `HardFloorAction::{Ordinary, WipeDisk, WipePaths, EditSafetyData, ApplySelfChange, DisableContainment}`, `HardFloorKind::{DiskOrHomeWipe, SafetyDataEdit, SelfChange, DisableContainment}`, `SafetyComponent::{Guard, Broker, Audit}`, and `HardFloorContext` (rejects empty/relative home). `hard_floor_verdict` marks disk wipes; edits to guard/broker/audit data; self-changes; containment disablement; and path wipes that resolve to `/`, home, or an ancestor of home. Path resolution follows symlinks on the deepest existing prefix, normalizes `.`/`..` lexically, treats relative/empty/unresolvable paths (including symlink loops and permission errors) as catastrophic fail-closed, and compares components rather than text (`/home/tester2` is ordinary). `gate_with_hard_floor` runs the floor before autonomy: any hard-floor action returns `Ask` with `GateReason::HardFloor(kind)` at every autonomy level, even for ordinary-assessed or scoped-approved actions; non-floor actions delegate to `decide` and return `GateReason::Autonomy(reason)`. Tests: `crates/atlas-guard/tests/hard_floor.rs` (4 passed) covers all floor categories at all levels, non-floor autonomy delegation, typed Display/explanation, symlink/dot-dot/root/home resolution, component-wise home boundaries, nested catastrophic targets, empty/relative home errors, and fail-closed resolution. Full workspace checks passed: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` -> `passed=166 failed=0`.
+
+
 ## Phase 2 report
 
 - Done with command/output evidence:
@@ -75,7 +78,7 @@
 ## Next
 
 1. Phase 2: continuing `atlas-llm` — mock-server streaming, tool-call assembly, cancellation, timeouts, retries/backoff, models.dev catalog/cache, setup key flow, reasoning stripping, reasoning-only retry, identity injection, fallback; mock-server proof.
-2. Phase 3: `P3-01` through `P3-08` done; continue with `P3-09` (hard floor) and the remaining approval/taint/audit tasks.
+2. Phase 3: `P3-01` through `P3-09` done; continue with `P3-10` (dangerous approval) and the remaining approval/taint/audit tasks.
 
 ## How to run
 

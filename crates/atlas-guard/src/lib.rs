@@ -2,3 +2,4 @@
 
 pub mod autonomy;
 pub mod autonomy_store;
+pub mod hard_floor;
