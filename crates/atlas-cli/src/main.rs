@@ -7,6 +7,7 @@ use atlas_core::paths::{AtlasPaths, XdgEnv};
 use atlas_core::protocol::StatusInfo;
 use atlas_guard::autonomy::AutonomyLevel;
 use atlas_guard::autonomy_store::{AutonomyChange, AutonomyStore, EvidenceState};
+use atlas_guard::sudo_password::{SudoPassword, SudoPasswordStore};
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
@@ -40,11 +41,26 @@ enum Command {
         #[command(subcommand)]
         command: AutonomyCommand,
     },
+    /// Store, inspect, or clear the sudo password in the system keyring
+    SudoPassword {
+        #[command(subcommand)]
+        command: SudoPasswordCommand,
+    },
     /// Manage the Atlas daemon
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum SudoPasswordCommand {
+    /// Enter the sudo password once and store it in the system keyring
+    Set,
+    /// Check whether a sudo password is stored (never prints it)
+    Status,
+    /// Remove the stored sudo password from the system keyring
+    Clear,
 }
 
 #[derive(Debug, Subcommand)]
@@ -121,6 +137,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Autonomy { command } => {
             run_autonomy(&paths, command)?;
+        }
+        Command::SudoPassword { command } => {
+            run_sudo_password(command)?;
         }
         command => {
             let config = Config::load(&paths.config_file())?;
@@ -222,6 +241,41 @@ fn run_autonomy(
     Ok(())
 }
 
+fn read_sudo_password() -> io::Result<String> {
+    if io::stdin().is_terminal() {
+        return rpassword::prompt_password("Sudo password: ");
+    }
+    eprint!("Sudo password: ");
+    io::stderr().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+fn run_sudo_password(command: SudoPasswordCommand) -> Result<(), Box<dyn std::error::Error>> {
+    let store = SudoPasswordStore::new();
+    match command {
+        SudoPasswordCommand::Set => {
+            let typed = read_sudo_password()?;
+            let password = SudoPassword::new(typed)?;
+            store.store(&password)?;
+            println!("sudo password: stored");
+        }
+        SudoPasswordCommand::Status => {
+            if store.is_stored()? {
+                println!("sudo password: stored");
+            } else {
+                println!("sudo password: not set");
+            }
+        }
+        SudoPasswordCommand::Clear => {
+            store.clear()?;
+            println!("sudo password: cleared");
+        }
+    }
+    Ok(())
+}
+
 async fn run_command(
     command: Command,
     paths: &AtlasPaths,
@@ -232,7 +286,7 @@ async fn run_command(
             run_setup(paths, provider, base_url)?;
             return Ok(());
         }
-        Command::Autonomy { .. } => {
+        Command::Autonomy { .. } | Command::SudoPassword { .. } => {
             // Handled locally before the daemon runtime starts.
             return Ok(());
         }

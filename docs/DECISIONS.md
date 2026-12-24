@@ -558,3 +558,39 @@ limitations belong to the Phase 6 voice pipeline. Tests:
 `crates/atlas-guard/tests/dangerous_approval.rs` (4 passed). Full workspace checks:
 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` ->
 `passed=170 failed=0`.
+
+## D035 — Sudo password in the desktop keyring, stdin-only and redacted
+
+`atlas-guard::sudo_password` stores the sudo password through the system
+desktop keyring using the fixed absolute binary `/usr/bin/secret-tool` (never
+`PATH`) with fixed attributes `application=atlas purpose=sudo-password` and
+label `Atlas sudo password`; production `SudoPasswordStore::new()` hardcodes
+this. `for_application` accepts a strictly validated `[A-Za-z0-9._-]{1,128}`
+profile so tests can use unique entries and clean up only their own data.
+
+The secret is passed only on the child's stdin, never argv or environment.
+`Command::env_clear()` removes all inherited variables, then only
+`DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`, `HOME`, `DISPLAY`, and
+`WAYLAND_DISPLAY` are copied so Secret Service works without handing unrelated
+API keys or tokens to the helper. Child stdout/stderr are captured, never
+inherited; errors include only operation/status or a fixed message, never raw
+stderr or secret bytes. `SudoPassword` validates non-empty, <=4096 bytes, UTF-8,
+no control characters, redacts `Debug` as `SudoPassword([REDACTED])`, has no
+serde/Display implementation, and wipes bytes on drop with `zeroize::Zeroizing`.
+`SudoPasswordStore` implements `PasswordAuthority` with a constant-time
+comparison so the P3-10 typed-password fallback checks the stored password
+without revealing it.
+
+CLI `atlas sudo-password set` prompts with `rpassword` on a terminal (no echo)
+or reads one newline-stripped line from piped stdin, stores the password once,
+and prints only `sudo password: stored`; `status` reports stored/not set without
+printing the secret; `clear` removes it. Unit tests (3 passed) use a fake
+`secret-tool` to verify exact argv, exact stdin bytes, filtered environment,
+absence of the secret from argv/env, lookup/clear, failure classification, and
+validation. Integration tests (`crates/atlas-guard/tests/sudo_password.rs`, 2
+passed) exercised the real system keyring via unique profiles: store/load/
+overwrite/clear, redaction, missing entry, and dangerous-approval fallback.
+Manual CLI check against the real entry produced `not set` -> `stored` with no
+secret in stdout/stderr -> `cleared` -> `not set`. Full workspace checks:
+`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` ->
+`passed=175 failed=0`.

@@ -4,3 +4,4 @@ pub mod autonomy;
 pub mod autonomy_store;
 pub mod dangerous_approval;
 pub mod hard_floor;
+pub mod sudo_password;
