@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
-    command_from_args, BubblewrapSandbox, SandboxError, SandboxSpec, PROBE_IN_SANDBOX_PATH,
+    command_from_args, route_command, BubblewrapSandbox, ExecutionRoute, SandboxError, SandboxSpec,
+    PROBE_IN_SANDBOX_PATH,
 };
 
 const ISOLATION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -78,8 +79,10 @@ impl IsolationReport {
 /// A request to run something inside a sandbox.
 ///
 /// Arbitrary commands are a distinct typed request from the fixed read-only
-/// diagnostics. Degraded mode refuses the former and executes only the
-/// latter, without inspecting or matching command text.
+/// diagnostics. The `Arbitrary` payload is passed opaquely to verified
+/// containment; it is never classified by command text. Degraded mode refuses
+/// this variant unconditionally and executes only the typed `ReadOnly` enum,
+/// without inspecting program names, arguments, or shell syntax.
 #[derive(Debug, Clone, Copy)]
 pub enum SandboxCommand<'a> {
     Arbitrary {
@@ -157,6 +160,11 @@ impl VerifiedSandbox {
         &self.sandbox
     }
 
+    /// Routes a typed request through verified containment.
+    pub fn route(&self, command: &SandboxCommand<'_>) -> ExecutionRoute {
+        route_command(true, command)
+    }
+
     /// Executes an arbitrary or fixed command through the verified sandbox.
     pub fn execute(&self, command: &SandboxCommand<'_>) -> Result<Output, SandboxError> {
         let (program, args) = match command {
@@ -220,12 +228,19 @@ impl RefusingSandbox {
         )
     }
 
+    /// Routes a typed request in the degraded state.
+    pub fn route(&self, command: &SandboxCommand<'_>) -> ExecutionRoute {
+        route_command(false, command)
+    }
+
     pub fn execute(&self, command: &SandboxCommand<'_>) -> Result<Output, SandboxError> {
-        match command {
-            SandboxCommand::Arbitrary { .. } => Err(SandboxError::ContainmentUnavailable {
-                reason: self.reason.clone(),
-            }),
-            SandboxCommand::ReadOnly(command) => run_read_only(&self.workspace, *command),
+        match self.route(command) {
+            ExecutionRoute::FixedReadOnly(command) => run_read_only(&self.workspace, command),
+            ExecutionRoute::Refused | ExecutionRoute::Contained => {
+                Err(SandboxError::ContainmentUnavailable {
+                    reason: self.reason.clone(),
+                })
+            }
         }
     }
 }
@@ -277,6 +292,14 @@ impl SandboxStart {
             ),
             Self::Refusing(sandbox) => sandbox.describe(),
         }
+    }
+
+    /// Routes a typed command request from the current containment state.
+    ///
+    /// The decision depends only on verified/refusing state and the command's
+    /// typed variant, never on program or argument text.
+    pub fn route(&self, command: &SandboxCommand<'_>) -> ExecutionRoute {
+        route_command(self.is_contained(), command)
     }
 
     pub fn execute(&self, command: &SandboxCommand<'_>) -> Result<Output, SandboxError> {

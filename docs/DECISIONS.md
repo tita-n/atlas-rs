@@ -328,3 +328,26 @@ fixed arguments, no shell, and a cleared environment. The command type, not
 command text, decides whether execution is allowed. `scripts/install-systemd-user.sh`
 now stages and installs `atlas-sandbox-helper` and `atlas-sandbox-probe` beside
 `atlas` and `atlas-daemon`.
+
+## D028 — Typed command routing, never command-text matching
+
+`atlas-sandbox::routing` exposes `ExecutionRoute::{Contained, FixedReadOnly,
+Refused}` and `route_command(contained, &SandboxCommand)`. The decision uses
+only whether containment was verified and which typed `SandboxCommand` variant
+was requested. In verified state every request routes to containment; in the
+refusing state `ReadOnly(ReadOnlyCommand)` routes to that specific fixed
+absolute-program diagnostic, while `Arbitrary { .. }` is refused with its
+program and argument strings ignored. There is no regex, substring scan,
+tokenization, base64 decoding, or other command-text classifier in
+`atlas-sandbox`.
+
+`VerifiedSandbox::route`, `RefusingSandbox::route`, and `SandboxStart::route`
+delegate to that function, and `RefusingSandbox::execute` dispatches from its
+route result so arbitrary text can never reach the host in degraded mode.
+`tests/no_command_text_matching.rs` proves benign-looking and hostile-looking
+arbitrary requests route identically, `cd /; rm -rf *` and base64 pipelines are
+refused in the refusing state without host side effects, and in verified
+containment cwd-changing `rm -rf` and base64-decoded payloads targeting a host
+canary path can write only workspace markers while the host canary remains
+byte-identical. Safe test fixtures are guarded to stay under the temp directory
+and outside HOME and the repository.

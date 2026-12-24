@@ -3,6 +3,7 @@
 
 mod isolation;
 mod landlock_policy;
+mod routing;
 pub mod seccomp;
 
 pub use isolation::{
@@ -10,6 +11,7 @@ pub use isolation::{
     SandboxStart, VerifiedSandbox,
 };
 pub use landlock_policy::LandlockPolicy;
+pub use routing::{route_command, ExecutionRoute};
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
