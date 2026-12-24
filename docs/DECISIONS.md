@@ -453,3 +453,48 @@ plus an auditable reason:
 - `Unattended` returns `Allow` (`Unattended`) for ordinary approval-requiring
   actions. The hard floor (P3-09) is evaluated separately and will always ask
   regardless of level; no persistence or UI wiring exists yet (P3-08).
+
+## D032 — Autonomy lowering ceremony and tamper-evident storage
+
+`atlas-guard::autonomy` now describes each level with a label, plain-language
+risk, `requires_friction`, and an exact confirmation phrase. Only non-default
+levels require friction; their phrases are distinct (`I ACCEPT SCOPED APPROVAL`
+and `I ACCEPT UNATTENDED`). `LevelDescription::red_warning()` renders an ANSI
+red (`\x1b[31m` … `\x1b[0m`) warning containing the label, risk, and exact
+phrase.
+
+`atlas-guard::autonomy_store::AutonomyStore` persists the setting in
+`$XDG_STATE_HOME/atlas/autonomy.json` (`AtlasPaths::autonomy_file`) with a
+companion `autonomy.sha256` (`AtlasPaths::autonomy_evidence_file`) holding the
+SHA-256 hex digest (computed with `ring::digest::SHA256`) of the exact settings
+bytes. Both files are written atomically via same-directory 0600 temp files and
+rename, refuse symlinked/non-regular targets, and preflight both targets before
+writing either. Evidence is written before settings so an interrupted write
+leaves a detectable mismatch rather than an unproven lowered level.
+
+`set_level(requested, typed)` compares only against the effective level read
+fresh from disk. If `requested.lowers_from(current)`, a missing typed phrase
+returns `ConfirmationRequired` with the red warning and exact phrase without
+writing; a wrong phrase returns `ConfirmationMismatch` without writing; only
+the exact phrase applies. Raising or keeping the level applies without friction.
+`status()` verifies files on every call: missing settings/evidence means
+`Default` (confirm-all); any symlink, non-regular file, unreadable file,
+missing evidence, digest mismatch, invalid/unknown-field JSON, or negative time
+is reported as `EvidenceState::Tampered` and the effective level fails safe to
+confirm-all. A tampered store therefore still requires the full ceremony to
+lower again. This detects modification of stored settings; it is tamper-evident
+rather than an OS-key-backed authenticity proof, and P3-11/P3-15 will add the
+keyring and immutable audit layers.
+
+`atlas autonomy status` prints the effective level and shows a red warning on
+stderr when storage failed verification. `atlas autonomy set <confirm-all|scoped|unattended>`
+shows the red warning, reads an exact typed phrase (line endings stripped only)
+when lowering, and refuses missing/wrong confirmation or EOF with no change;
+raising needs no confirmation. Tests: `atlas-guard/tests/autonomy_store.rs` (3
+passed) covers ceremony/red warning, exact phrases, persistence, 0600 files,
+raising/same, digest tamper/removal, corrupt JSON, extra fields, evidence
+without settings, and symlink protection; `atlas-cli/tests/autonomy.rs` (3
+passed) covers the real CLI default/status, failing wrong/missing phrases,
+successful lowering and raising, distinct phrases, red warnings, file modes,
+and tampered-status fallback. Full workspace checks passed: `cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings`, `cargo test` -> `passed=162 failed=0`.

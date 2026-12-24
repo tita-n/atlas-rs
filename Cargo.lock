@@ -111,6 +111,7 @@ version = "0.1.0"
 dependencies = [
  "atlas-core",
  "atlas-daemon",
+ "atlas-guard",
  "atlas-memory",
  "clap",
  "futures-util",
@@ -161,8 +162,11 @@ dependencies = [
 name = "atlas-guard"
 version = "0.1.0"
 dependencies = [
+ "atlas-core",
+ "ring",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
 ]
 

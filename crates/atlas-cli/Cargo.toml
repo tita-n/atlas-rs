@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 atlas-core = { path = "../atlas-core" }
+atlas-guard = { path = "../atlas-guard" }
 clap.workspace = true
 futures-util.workspace = true
 rpassword.workspace = true

@@ -102,6 +102,14 @@ impl AtlasPaths {
         self.cache_dir.join("models.dev.json")
     }
 
+    pub fn autonomy_file(&self) -> PathBuf {
+        self.state_dir.join("autonomy.json")
+    }
+
+    pub fn autonomy_evidence_file(&self) -> PathBuf {
+        self.state_dir.join("autonomy.sha256")
+    }
+
     pub fn socket_file(&self) -> PathBuf {
         self.runtime_dir.join("daemon.sock")
     }

@@ -74,7 +74,7 @@ until that check is actually performed.
 - [x] `P3-05` Broker exposes typed actions (install package, enable service, allow network to host, add folder, run as root) rather than free-form shell where possible.
 - [x] `P3-06` Grants are given once, listed, and revocable; a free-form root command is shown in full and approved each time.
 - [x] `P3-07` Autonomy levels: confirm-all (default), scoped (approve a task scope once), unattended.
-- [ ] `P3-08` Lowering autonomy shows a red warning and requires typed confirmation; setting is stored tamper-evidently.
+- [x] `P3-08` Lowering autonomy shows a red warning and requires typed confirmation; setting is stored tamper-evidently.
 - [ ] `P3-09` Hard floor always asks for: wiping disks or home, editing guard/broker/audit data, applying self-changes, turning off containment.
 - [ ] `P3-10` Dangerous approval gives a plain-language explanation, then safe word plus verified voice; typed password is fallback; voice alone is never proof.
 - [ ] `P3-11` Sudo password is entered once, stored encrypted in the system keyring, and never shown to the model.

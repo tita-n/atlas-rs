@@ -5,6 +5,8 @@ use atlas_cli::{Client, ClientError};
 use atlas_core::config::{Config, ProviderConfig, ProviderKind};
 use atlas_core::paths::{AtlasPaths, XdgEnv};
 use atlas_core::protocol::StatusInfo;
+use atlas_guard::autonomy::AutonomyLevel;
+use atlas_guard::autonomy_store::{AutonomyChange, AutonomyStore, EvidenceState};
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
@@ -33,11 +35,48 @@ enum Command {
         #[arg(long)]
         base_url: Option<String>,
     },
+    /// View or change how often Atlas asks for approval
+    Autonomy {
+        #[command(subcommand)]
+        command: AutonomyCommand,
+    },
     /// Manage the Atlas daemon
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum AutonomyCommand {
+    /// Show the current autonomy level and verification state
+    Status,
+    /// Change the autonomy level; lowering requires a typed confirmation
+    Set {
+        /// Target autonomy level
+        #[arg(value_enum)]
+        level: AutonomyLevelChoice,
+    },
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum AutonomyLevelChoice {
+    #[value(name = "confirm-all")]
+    ConfirmAll,
+    #[value(name = "scoped")]
+    Scoped,
+    #[value(name = "unattended")]
+    Unattended,
+}
+
+impl From<AutonomyLevelChoice> for AutonomyLevel {
+    fn from(choice: AutonomyLevelChoice) -> Self {
+        match choice {
+            AutonomyLevelChoice::ConfirmAll => AutonomyLevel::ConfirmAll,
+            AutonomyLevelChoice::Scoped => AutonomyLevel::Scoped,
+            AutonomyLevelChoice::Unattended => AutonomyLevel::Unattended,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -79,6 +118,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Command::Setup { provider, base_url } => {
             run_setup(&paths, provider, base_url)?;
+        }
+        Command::Autonomy { command } => {
+            run_autonomy(&paths, command)?;
         }
         command => {
             let config = Config::load(&paths.config_file())?;
@@ -135,6 +177,51 @@ fn read_api_key() -> io::Result<String> {
     Ok(line)
 }
 
+fn run_autonomy(
+    paths: &AtlasPaths,
+    command: AutonomyCommand,
+) -> Result<(), Box<dyn std::error::Error>> {
+    paths.ensure_private_dirs()?;
+    let store = AutonomyStore::new(paths);
+    match command {
+        AutonomyCommand::Status => {
+            let status = store.status();
+            if let EvidenceState::Tampered { reason } = status.evidence() {
+                eprintln!(
+                    "\x1b[31mRED WARNING: stored autonomy setting failed verification: {reason}. Using confirm-all.\x1b[0m"
+                );
+            }
+            println!("autonomy: {}", status.level().as_str());
+        }
+        AutonomyCommand::Set { level } => {
+            let requested = AutonomyLevel::from(level);
+            let settings = match store.set_level(requested, None)? {
+                AutonomyChange::Applied(settings) => settings,
+                AutonomyChange::ConfirmationRequired { warning, phrase } => {
+                    eprintln!("{warning}");
+                    eprint!("Type exactly \"{phrase}\" to confirm: ");
+                    io::stderr().flush()?;
+                    let mut line = String::new();
+                    if io::stdin().read_line(&mut line)? == 0 {
+                        return Err("a typed confirmation is required; nothing was changed".into());
+                    }
+                    let typed = line.trim_end_matches(['\r', '\n']);
+                    match store.set_level(requested, Some(typed))? {
+                        AutonomyChange::Applied(settings) => settings,
+                        AutonomyChange::ConfirmationRequired { .. } => {
+                            return Err(
+                                "confirmation is still required; nothing was changed".into()
+                            );
+                        }
+                    }
+                }
+            };
+            println!("autonomy: {}", settings.level.as_str());
+        }
+    }
+    Ok(())
+}
+
 async fn run_command(
     command: Command,
     paths: &AtlasPaths,
@@ -143,6 +230,10 @@ async fn run_command(
     match command {
         Command::Setup { provider, base_url } => {
             run_setup(paths, provider, base_url)?;
+            return Ok(());
+        }
+        Command::Autonomy { .. } => {
+            // Handled locally before the daemon runtime starts.
             return Ok(());
         }
         Command::Ping => {

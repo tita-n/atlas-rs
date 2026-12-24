@@ -288,6 +288,61 @@ pub fn decide(
     }
 }
 
+/// Plain-language description of a level and the friction needed to set it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LevelDescription {
+    pub level: AutonomyLevel,
+    pub label: &'static str,
+    pub risk: &'static str,
+    pub requires_friction: bool,
+    pub confirmation_phrase: Option<&'static str>,
+}
+
+impl LevelDescription {
+    /// A red (ANSI) warning shown before a lowering can be confirmed.
+    pub fn red_warning(&self) -> String {
+        let phrase = self
+            .confirmation_phrase
+            .unwrap_or("no confirmation phrase is required");
+        format!(
+            "\x1b[31mRED WARNING: lowering autonomy to {} ({})\n{}\nType exactly: {phrase}\x1b[0m",
+            self.label, self.level, self.risk
+        )
+    }
+}
+
+/// Describes what a level means and how much friction changing to it needs.
+pub fn describe_level(level: AutonomyLevel) -> LevelDescription {
+    match level {
+        AutonomyLevel::ConfirmAll => LevelDescription {
+            level,
+            label: "Confirm all",
+            risk: "You approve every approval-requiring action individually. This is the default and nothing changes automatically.",
+            requires_friction: false,
+            confirmation_phrase: None,
+        },
+        AutonomyLevel::Scoped => LevelDescription {
+            level,
+            label: "Scoped approval",
+            risk: "You approve a task's declared scope once, then actions inside that scope run without asking. Anything outside the scope still asks. Lowering autonomy gives up per-action checks inside the scope.",
+            requires_friction: true,
+            confirmation_phrase: Some("I ACCEPT SCOPED APPROVAL"),
+        },
+        AutonomyLevel::Unattended => LevelDescription {
+            level,
+            label: "Unattended",
+            risk: "Atlas runs approval-requiring actions without asking. Anything it gets wrong is yours to undo. Only hard-floor actions still ask. Lowering autonomy gives up per-action checks.",
+            requires_friction: true,
+            confirmation_phrase: Some("I ACCEPT UNATTENDED"),
+        },
+    }
+}
+
+/// The exact phrase a user must type to lower autonomy to `level`.
+pub fn confirmation_phrase_for(level: AutonomyLevel) -> Option<&'static str> {
+    describe_level(level).confirmation_phrase
+}
+
 /// Errors from parsing or constructing autonomy types.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AutonomyError {
@@ -297,4 +352,8 @@ pub enum AutonomyError {
     InvalidCategory { value: String },
     #[error("a task scope must approve at least one action category")]
     EmptyTaskScope,
+    #[error("typed confirmation did not match; expected exactly {required_phrase:?}")]
+    ConfirmationMismatch { required_phrase: &'static str },
+    #[error("autonomy storage error: {detail}")]
+    Storage { detail: String },
 }
