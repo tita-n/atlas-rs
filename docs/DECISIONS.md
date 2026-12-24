@@ -770,6 +770,20 @@ eviction and fail-closed preservation. Full checks:
 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
 `cargo test` -> `passed=204 failed=0`.
 
+## D046 — Immutable guard, broker, and audit surfaces
+
+P4-09 denies file-tool writes/edits to guard, broker, audit-named files,
+memory migrations, and the audit-bearing database implementation. Since
+arbitrary shell syntax cannot be safely filtered by text matching, the
+`SandboxSpec` now accepts canonicalized workspace-descendant read-only mounts.
+`ToolExecutor` mounts guard/broker directories, memory migrations, and
+`atlas-memory/src/database.rs` read-only after the writable workspace mount.
+This gives shell commands the same kernel-enforced boundary as file tools.
+Tests verify both write-tool denial and shell-redirection denial with original
+contents preserved. Unsupported/symlink-escaped read-only mount paths fail
+closed. This policy applies when the coding workspace contains those Atlas
+paths; it does not make arbitrary external tool execution safe.
+
 ## D045 — Prompt-level task planning guidance
 
 P4-06 adds a system instruction asking the model to briefly plan non-trivial

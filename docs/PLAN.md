@@ -94,7 +94,7 @@ until that check is actually performed.
 - [x] `P4-06` For non-trivial tasks, plan briefly and take the direct route.
 - [ ] `P4-07` Coding work: detect environment, install with approval, direct external agents (Claude Code, OpenCode, others), then verify their result.
 - [ ] `P4-08` Self-modification: change source in a copy, build, test, explain in plain words, ask, install, health check, and automatically roll back if the daemon fails to start.
-- [ ] `P4-09` Guard, broker, and audit code are never self-editable.
+- [x] `P4-09` Guard, broker, and audit code are never self-editable.
 - [ ] `P4-PROOF` The task "create two files and run their tests" produces real files and real test output.
 
 ## Phase 5: Memory and personality

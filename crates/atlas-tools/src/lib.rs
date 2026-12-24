@@ -73,6 +73,8 @@ pub enum ToolError {
     PathOutsideWorkspace(PathBuf),
     #[error("tool path cannot be resolved: {0}")]
     PathUnresolvable(PathBuf),
+    #[error("protected Atlas guard, broker, or audit path is not editable: {0}")]
+    ProtectedPath(PathBuf),
     #[error("edit text must not be empty")]
     EmptyEditMatch,
     #[error("edit requires exactly one match; found {matches}")]
@@ -117,10 +119,22 @@ impl ToolExecutor {
         if !workspace.is_dir() {
             return Err(ToolError::InvalidWorkspace(workspace));
         }
-        let sandbox = SandboxStart::start(
-            SandboxSpec::new(&workspace)
-                .map_err(|_| ToolError::InvalidWorkspace(workspace.clone()))?,
-        );
+        let mut spec = SandboxSpec::new(&workspace)
+            .map_err(|_| ToolError::InvalidWorkspace(workspace.clone()))?;
+        for relative in [
+            "crates/atlas-guard",
+            "crates/atlas-broker",
+            "crates/atlas-memory/migrations",
+            "crates/atlas-memory/src/database.rs",
+        ] {
+            let protected = workspace.join(relative);
+            if protected.exists() {
+                spec = spec
+                    .add_read_only_path(&protected)
+                    .map_err(|_| ToolError::InvalidWorkspace(protected.clone()))?;
+            }
+        }
+        let sandbox = SandboxStart::start(spec);
         Ok(Self {
             workspace,
             sandbox,
@@ -191,6 +205,7 @@ impl ToolExecutor {
 
     fn write(&self, path: &Path, content: &str) -> Result<ToolOutput, ToolError> {
         let path = self.resolve_path(path)?;
+        self.ensure_editable(&path)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|source| ToolError::Io {
                 path: parent.to_path_buf(),
@@ -217,6 +232,7 @@ impl ToolExecutor {
             return Err(ToolError::EmptyEditMatch);
         }
         let path = self.resolve_path(path)?;
+        self.ensure_editable(&path)?;
         let original = fs::read_to_string(&path).map_err(|source| ToolError::Io {
             path: path.clone(),
             source,
@@ -370,6 +386,27 @@ impl ToolExecutor {
         } else {
             Err(ToolError::PathOutsideWorkspace(original))
         }
+    }
+
+    fn ensure_editable(&self, path: &Path) -> Result<(), ToolError> {
+        let relative = path
+            .strip_prefix(&self.workspace)
+            .map_err(|_| ToolError::PathOutsideWorkspace(path.to_path_buf()))?;
+        let components = relative
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>();
+        let protected_module = components.len() >= 2
+            && components[0] == "crates"
+            && matches!(components[1].as_ref(), "atlas-guard" | "atlas-broker");
+        let audit_code = components.iter().any(|component| {
+            let component = component.to_ascii_lowercase();
+            component.contains("audit")
+        });
+        if protected_module || audit_code {
+            return Err(ToolError::ProtectedPath(path.to_path_buf()));
+        }
+        Ok(())
     }
 }
 

@@ -3,7 +3,7 @@
 ## Current state
 
 - Phase 1: complete; all P1 checkboxes and ARCH-05/06/09 are ticked.
-- Next: Phase 4 (Tools and agent loop) per SPEC/PLAN; P4-01 through P4-06 done, continuing with P4-07.
+- Next: Phase 4 (Tools and agent loop) per SPEC/PLAN; P4-01 through P4-06 and P4-09 done; continuing with P4-07 and P4-08.
 - Session start: read `docs/SPEC.md`, `docs/PLAN.md`, and `docs/PROGRESS.md` before touching code.
 - New Rust workspace: `/home/titan/atlas-rust` (separate from the read-only TypeScript repo).
 - Toolchain: rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1 (3acc79c0f 2026-11-05).
@@ -89,6 +89,8 @@
 
 - `P4-06`: the agent loop now supplies a system instruction to briefly plan non-trivial work and then take the direct route, while directing trivial requests to act or answer directly. Existing caller system instructions remain intact. A scripted-provider regression test verifies the guidance reaches model requests alongside the caller's instruction. This is model-directed planning guidance, not a separately enforced planning phase; it does not currently detect task complexity deterministically.
 
+- `P4-09`: blocked writes/edits to `crates/atlas-guard/**`, `crates/atlas-broker/**`, audit-named files, Atlas memory migrations, and `atlas-memory/src/database.rs` in file tools. More importantly, the sandbox now supports canonicalized nested read-only mounts, and `ToolExecutor` mounts guard, broker, audit-bearing DB code, and memory migrations read-only after the workspace mount. This prevents a shell command from bypassing file-tool checks. Regression test verifies direct tool write and a shell redirection both fail while original bytes remain unchanged. Targeted suite passed; full workspace verification pending.
+
 
 ## Phase 2 report
 
@@ -111,7 +113,7 @@
 ## Next
 
 1. Phase 2: continuing `atlas-llm` — mock-server streaming, tool-call assembly, cancellation, timeouts, retries/backoff, models.dev catalog/cache, setup key flow, reasoning stripping, reasoning-only retry, identity injection, fallback; mock-server proof.
-2. Phase 3: `P3-01` through `P3-PROOF` done; Phase 4: `P4-01` through `P4-06` done, continuing with `P4-07` (coding environment and external-agent workflow).
+2. Phase 3: `P3-01` through `P3-PROOF` done; Phase 4: `P4-01` through `P4-06` and `P4-09` done; P4-07 (coding workflow) and P4-08 (self-modification workflow) remain.
 
 ## How to run
 

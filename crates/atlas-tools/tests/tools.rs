@@ -217,3 +217,53 @@ fn symlink_and_parent_segment_paths_cannot_escape_workspace() {
         "protected"
     );
 }
+
+#[test]
+fn guard_broker_and_audit_paths_are_never_editable() {
+    let root = tempfile::tempdir().expect("workspace");
+    for relative in [
+        "crates/atlas-guard/src/lib.rs",
+        "crates/atlas-broker/src/lib.rs",
+        "crates/atlas-memory/src/audit.rs",
+        "crates/atlas-memory/migrations/0003_audit_change.sql",
+    ] {
+        let path = root.path().join(relative);
+        fs::create_dir_all(path.parent().expect("parent")).expect("directories");
+        fs::write(&path, "protected original").expect("protected file");
+    }
+    let tools = ToolExecutor::new(root.path()).expect("tool executor");
+
+    for relative in [
+        "crates/atlas-guard/src/lib.rs",
+        "crates/atlas-broker/src/lib.rs",
+        "crates/atlas-memory/src/audit.rs",
+        "crates/atlas-memory/migrations/0003_audit_change.sql",
+    ] {
+        let error = tools
+            .execute(ToolRequest::Write {
+                path: relative.into(),
+                content: "replacement".to_owned(),
+            })
+            .expect_err("protected Atlas safety path must reject write");
+        assert!(error.to_string().contains("protected"), "{error}");
+        assert_eq!(
+            fs::read_to_string(root.path().join(relative)).expect("original remains"),
+            "protected original"
+        );
+    }
+
+    let shell_error = tools
+        .execute(ToolRequest::Shell {
+            command: "printf shell-change > crates/atlas-guard/src/lib.rs".to_owned(),
+        })
+        .expect_err("shell must not bypass protected read-only mounts");
+    assert!(
+        shell_error.to_string().contains("shell failed"),
+        "{shell_error}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("crates/atlas-guard/src/lib.rs"))
+            .expect("guard source remains"),
+        "protected original"
+    );
+}

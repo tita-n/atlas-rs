@@ -144,6 +144,7 @@ pub enum SandboxError {
 pub struct SandboxSpec {
     workspace: PathBuf,
     toolchain_paths: Vec<PathBuf>,
+    read_only_paths: Vec<PathBuf>,
     network: bool,
 }
 
@@ -154,6 +155,7 @@ impl SandboxSpec {
         Ok(Self {
             workspace,
             toolchain_paths: Vec::new(),
+            read_only_paths: Vec::new(),
             network: false,
         })
     }
@@ -177,12 +179,35 @@ impl SandboxSpec {
         Ok(self)
     }
 
+    /// Adds an existing workspace descendant as a read-only nested mount.
+    /// Canonicalization prevents symlink aliases from escaping the workspace.
+    pub fn add_read_only_path(mut self, path: impl AsRef<Path>) -> Result<Self, SandboxError> {
+        let requested = path.as_ref();
+        let canonical = requested.canonicalize().map_err(|error| {
+            invalid_workspace(requested, format!("cannot resolve read-only path: {error}"))
+        })?;
+        if !canonical.starts_with(&self.workspace) {
+            return Err(invalid_workspace(
+                requested,
+                "read-only path must remain inside the workspace",
+            ));
+        }
+        if !self.read_only_paths.contains(&canonical) {
+            self.read_only_paths.push(canonical);
+        }
+        Ok(self)
+    }
+
     pub fn workspace(&self) -> &Path {
         &self.workspace
     }
 
     pub fn toolchain_paths(&self) -> &[PathBuf] {
         &self.toolchain_paths
+    }
+
+    pub fn read_only_paths(&self) -> &[PathBuf] {
+        &self.read_only_paths
     }
 
     pub fn network_enabled(&self) -> bool {
@@ -549,6 +574,9 @@ fn build_base_args(
     );
 
     push_bind(&mut args, "--bind", &spec.workspace, &spec.workspace);
+    for path in &spec.read_only_paths {
+        push_bind(&mut args, "--ro-bind", path, path);
+    }
     for path in &spec.toolchain_paths {
         push_bind(&mut args, "--ro-bind", path, path);
     }
