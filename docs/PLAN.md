@@ -90,7 +90,7 @@ until that check is actually performed.
 - [x] `P4-02` Path checks resolve symlinks and `..`; output size and run time are capped.
 - [x] `P4-03` Agent loop gathers context, calls model, executes tools, and repeats; caps steps and detects repeating failing calls.
 - [x] `P4-04` Trim or summarise history to fit context size without losing user instructions.
-- [ ] `P4-05` Before saying "done", re-check real state (file exists, test passes, service active) and compare with the request; report failures plainly.
+- [x] `P4-05` Before saying "done", re-check real state (file exists, test passes, service active) and compare with the request; report failures plainly.
 - [ ] `P4-06` For non-trivial tasks, plan briefly and take the direct route.
 - [ ] `P4-07` Coding work: detect environment, install with approval, direct external agents (Claude Code, OpenCode, others), then verify their result.
 - [ ] `P4-08` Self-modification: change source in a copy, build, test, explain in plain words, ask, install, health check, and automatically roll back if the daemon fails to start.

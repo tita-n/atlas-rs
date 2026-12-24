@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use atlas_agent::{Agent, AgentConfig, AgentError};
+use atlas_agent::{Agent, AgentConfig, AgentError, VerificationCheck};
 use atlas_llm::{
     CancellationToken, CompletionRequest, CompletionResponse, FinishReason, Message, Provider,
     ProviderError, ProviderStream, Role, ToolCall,
@@ -311,6 +311,45 @@ async fn context_budget_fails_instead_of_dropping_user_instructions() {
         Err(AgentError::InstructionsExceedContext { max_tokens: 8, .. })
     ));
     assert_eq!(provider.request_count(), 0);
+}
+
+#[tokio::test]
+async fn verified_run_checks_real_file_and_command_state_before_final_answer() {
+    let root = tempfile::tempdir().expect("workspace");
+    let provider = ScriptedProvider::new([completion("All done.", vec![])]);
+    let agent = Agent::new(
+        Arc::new(provider),
+        root.path(),
+        AgentConfig {
+            model: "test-model".to_owned(),
+            max_steps: 2,
+            repeated_failure_limit: 2,
+            max_context_tokens: 10_000,
+        },
+    )
+    .expect("agent");
+    std::fs::write(root.path().join("result.txt"), "real output").expect("fixture");
+
+    let result = agent
+        .run_verified(
+            "Create result.txt and run its tests.",
+            &[
+                VerificationCheck::FileExists("result.txt".into()),
+                VerificationCheck::CommandSucceeds(
+                    "test \"$(cat result.txt)\" = 'real output'".into(),
+                ),
+                VerificationCheck::CommandSucceeds("test -f missing.txt".into()),
+            ],
+        )
+        .await
+        .expect("verified run");
+
+    assert_eq!(result.verifications.len(), 3);
+    assert!(result.verifications[0].passed);
+    assert!(result.verifications[1].passed);
+    assert!(!result.verifications[2].passed);
+    assert!(result.answer.contains("Verification failed"));
+    assert!(result.answer.contains("missing.txt"));
 }
 
 #[test]

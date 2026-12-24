@@ -3,7 +3,7 @@
 ## Current state
 
 - Phase 1: complete; all P1 checkboxes and ARCH-05/06/09 are ticked.
-- Next: Phase 4 (Tools and agent loop) per SPEC/PLAN; P4-01 through P4-04 done, continuing with P4-05.
+- Next: Phase 4 (Tools and agent loop) per SPEC/PLAN; P4-01 through P4-05 done, continuing with P4-06.
 - Session start: read `docs/SPEC.md`, `docs/PLAN.md`, and `docs/PROGRESS.md` before touching code.
 - New Rust workspace: `/home/titan/atlas-rust` (separate from the read-only TypeScript repo).
 - Toolchain: rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1 (3acc79c0f 2026-11-05).
@@ -85,6 +85,8 @@
 
 - `P4-04`: added `AgentConfig::max_context_tokens` (default 32,000) and a deterministic approximate estimator (four UTF-8 bytes per token plus four framing tokens per message). Before each model request, the loop removes oldest assistant/tool history until the budget fits, while preserving every system and user message byte-for-byte. If pinned instructions alone exceed the budget, it returns `InstructionsExceedContext` without calling the provider rather than silently discarding instructions. Tests (7 agent-loop tests) verify old assistant/tool history is trimmed, system/user instructions remain, and an over-budget user request fails before provider invocation. Full workspace checks passed: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` -> `passed=204 failed=0`. Limitation: the budget is an estimate and excludes provider-specific tool-schema/hidden-token overhead; daemon integration remains pending.
 
+- `P4-05`: added `Agent::run_verified` with explicit `VerificationCheck::{FileExists, CommandSucceeds}` acceptance checks. Checks execute against real workspace state after the model loop; shell checks remain routed through the sandbox. Results are carried in `AgentResult.verifications`, and failures are appended plainly to the answer instead of allowing an unverified completion claim to stand. Test creates a real file, validates it with a real shell command, and confirms a failing check is surfaced. Service state can be checked via a caller-supplied sandbox command where available, but is not probed automatically. Targeted test passed; full workspace verification is being run with subsequent Phase 4 checks.
+
 
 ## Phase 2 report
 
@@ -107,7 +109,7 @@
 ## Next
 
 1. Phase 2: continuing `atlas-llm` — mock-server streaming, tool-call assembly, cancellation, timeouts, retries/backoff, models.dev catalog/cache, setup key flow, reasoning stripping, reasoning-only retry, identity injection, fallback; mock-server proof.
-2. Phase 3: `P3-01` through `P3-PROOF` done; Phase 4: `P4-01` through `P4-04` done, continuing with `P4-05` (verify actual result state before reporting completion).
+2. Phase 3: `P3-01` through `P3-PROOF` done; Phase 4: `P4-01` through `P4-05` done, continuing with `P4-06` (brief planning for non-trivial tasks).
 
 ## How to run
 

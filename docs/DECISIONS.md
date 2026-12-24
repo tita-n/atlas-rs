@@ -769,3 +769,15 @@ and remain a limitation for future provider-aware budgeting. Tests cover
 eviction and fail-closed preservation. Full checks:
 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
 `cargo test` -> `passed=204 failed=0`.
+
+## D044 — Explicit acceptance checks before reporting verified completion
+
+P4-05 adds `Agent::run_verified` with caller-declared checks for workspace file
+readability and successful sandbox commands. It runs the agent loop first,
+then re-checks the requested evidence against actual state, records structured
+pass/fail results, and appends failures to the returned answer. This avoids
+silently treating a model's completion claim as proof. Service state is not
+automatically inferred; callers may request a service-status command where
+the sandbox environment permits it. Verification checks are explicit because
+the agent cannot safely infer objective acceptance criteria from arbitrary
+natural-language requests. The daemon does not yet integrate this API.

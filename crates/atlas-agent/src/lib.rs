@@ -38,6 +38,22 @@ pub struct AgentResult {
     pub answer: String,
     pub steps: usize,
     pub tool_calls: usize,
+    pub verifications: Vec<VerificationResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerificationCheck {
+    /// Confirm a workspace-relative file can be resolved and read.
+    FileExists(std::path::PathBuf),
+    /// Run a verification command through the configured sandbox.
+    CommandSucceeds(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationResult {
+    pub description: String,
+    pub passed: bool,
+    pub detail: String,
 }
 
 #[derive(Debug, Error)]
@@ -109,6 +125,34 @@ impl Agent {
             .await
     }
 
+    /// Runs the model/tool loop, then checks caller-declared acceptance
+    /// evidence against real workspace state. Failed checks are surfaced in
+    /// the returned answer so an unsupported "done" claim is not presented as
+    /// verified completion.
+    pub async fn run_verified(
+        &self,
+        user_input: &str,
+        checks: &[VerificationCheck],
+    ) -> Result<AgentResult, AgentError> {
+        let mut result = self.run(user_input).await?;
+        result.verifications = checks.iter().map(|check| self.verify(check)).collect();
+        let failed = result
+            .verifications
+            .iter()
+            .filter(|verification| !verification.passed)
+            .collect::<Vec<_>>();
+        if !failed.is_empty() {
+            result.answer.push_str("\n\nVerification failed:");
+            for verification in failed {
+                result.answer.push_str(&format!(
+                    "\n- {}: {}",
+                    verification.description, verification.detail
+                ));
+            }
+        }
+        Ok(result)
+    }
+
     /// Continues from caller-supplied context, preserving all messages between
     /// model turns and appending tool call/result messages as the loop runs.
     pub async fn run_with_context(
@@ -147,6 +191,7 @@ impl Agent {
                     answer: response.content,
                     steps,
                     tool_calls,
+                    verifications: Vec::new(),
                 });
             }
             if steps >= self.config.max_steps {
@@ -213,6 +258,43 @@ impl Agent {
             ""
         };
         Ok(format!("{}{}", output.text, truncation))
+    }
+
+    fn verify(&self, check: &VerificationCheck) -> VerificationResult {
+        match check {
+            VerificationCheck::FileExists(path) => {
+                let description = format!("file exists: {}", path.display());
+                match self.tools.execute(ToolRequest::Read { path: path.clone() }) {
+                    Ok(_) => VerificationResult {
+                        description,
+                        passed: true,
+                        detail: "file was read from the workspace".to_owned(),
+                    },
+                    Err(error) => VerificationResult {
+                        description,
+                        passed: false,
+                        detail: error.to_string(),
+                    },
+                }
+            }
+            VerificationCheck::CommandSucceeds(command) => {
+                let description = format!("command succeeds: {command}");
+                match self.tools.execute(ToolRequest::Shell {
+                    command: command.clone(),
+                }) {
+                    Ok(output) => VerificationResult {
+                        description,
+                        passed: true,
+                        detail: output.text,
+                    },
+                    Err(error) => VerificationResult {
+                        description,
+                        passed: false,
+                        detail: error.to_string(),
+                    },
+                }
+            }
+        }
     }
 }
 
