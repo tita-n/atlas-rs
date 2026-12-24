@@ -163,7 +163,9 @@ name = "atlas-guard"
 version = "0.1.0"
 dependencies = [
  "atlas-core",
+ "atlas-memory",
  "ring",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -194,6 +196,7 @@ version = "0.1.0"
 dependencies = [
  "atlas-core",
  "rusqlite",
+ "serde_json",
  "tempfile",
  "thiserror",
 ]
