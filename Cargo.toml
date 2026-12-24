@@ -5,6 +5,7 @@ members = [
     "crates/atlas-memory",
     "crates/atlas-sandbox",
     "crates/atlas-broker",
+    "crates/atlas-guard",
     "crates/atlas-llm",
     "crates/atlas-daemon",
     "crates/atlas-cli",

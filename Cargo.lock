@@ -158,6 +158,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "atlas-guard"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "atlas-llm"
 version = "0.1.0"
 dependencies = [

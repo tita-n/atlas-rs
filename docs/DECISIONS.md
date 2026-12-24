@@ -422,3 +422,34 @@ approvals stay consumed and new approval requests are required for each
 invocation. Actual privileged execution and integration with autonomy/immutable
 audit remain later Phase 3 tasks. `crates/atlas-broker/tests/grants_and_root_approval.rs`
 (3 passed) and full workspace checks passed with `passed=151 failed=0`.
+
+## D031 — Autonomy levels in atlas-guard with fail-closed scoped approval
+
+Phase 3 policy work lives in the prescribed `atlas-guard` crate (policy,
+autonomy, taint, audit). `atlas_guard::autonomy` defines
+`AutonomyLevel::{ConfirmAll, Scoped, Unattended}` with kebab-case wire names
+`confirm-all`, `scoped`, and `unattended`; `ConfirmAll` is the `Default` and
+`DEFAULT_AUTONOMY_LEVEL`. Parsing (`FromStr` and serde) is strict, display uses
+the wire name, and variant order is supervision order so
+`level.lowers_from(previous)` identifies a reduction in supervision for the
+P3-08 confirmation ceremony.
+
+Autonomy decides only whether an action that already requires approval can skip
+asking; it never classifies danger. `ActionAssessment` separates ordinary
+actions from approval-requiring actions and carries an optional
+`ActionCategory` matching the five closed broker categories. `TaskScope` is a
+non-empty deduplicated `BTreeSet` of categories; both `TaskScope::new` and serde
+deserialization reject an empty set (via `try_from`), so an empty "scope" can
+never approve anything. `decide(level, action, task_scope)` returns an outcome
+plus an auditable reason:
+
+- Ordinary actions always return `Allow` (`NotApprovalRequiring`).
+- `ConfirmAll` always returns `Ask` for approval-requiring actions, even when
+  the category is in an approved task scope (`ConfirmAll`).
+- `Scoped` returns `Allow` (`ScopedApproved`) only for a known category present
+  in the task scope approved once for that task. A missing scope
+  (`ScopedScopeRequired`), missing/unknown category (`ScopedCategoryUnknown`),
+  or category outside the scope (`ScopedOutsideScope`) returns `Ask`.
+- `Unattended` returns `Allow` (`Unattended`) for ordinary approval-requiring
+  actions. The hard floor (P3-09) is evaluated separately and will always ask
+  regardless of level; no persistence or UI wiring exists yet (P3-08).
