@@ -3,7 +3,8 @@
 ## Current state
 
 - Phase 1: complete; all P1 checkboxes and ARCH-05/06/09 are ticked.
-- Next: Phase 4 (Tools and agent loop) per SPEC/PLAN; P4-01 through P4-06, P4-09, and P4-PROOF done; P4-07 and P4-08 remain.
+- Phase 4 status: 8/10 items complete (P4-01 through P4-06, P4-09, and P4-PROOF). P4-07 and P4-08 remain blocked; Phase 4 is not complete.
+- Next: Phase 4 remains in progress; P4-07 needs an approved host installer/external-agent execution path, and P4-08 needs staged self-update, approval, service health-check, and rollback integration.
 - Session start: read `docs/SPEC.md`, `docs/PLAN.md`, and `docs/PROGRESS.md` before touching code.
 - New Rust workspace: `/home/titan/atlas-rust` (separate from the read-only TypeScript repo).
 - Toolchain: rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1 (3acc79c0f 2026-11-05).
@@ -94,6 +95,8 @@
 - `P4-PROOF`: added an agent-loop integration proof which creates two real files and a test script through model tool calls, runs that script through sandboxed shell execution, then checks both file contents and actual test output. Targeted proof passed in the current disposable test workspace. It does not imply daemon integration.
 
 - Phase 4 verification checkpoint: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and full `cargo test` passed after P4-05, P4-06, P4-09, and P4-PROOF changes: `passed=207 failed=0`. A first full run exposed that P4-06's injected planning instruction correctly consumes pinned context budget and made a P4-04 fixture too small; the fixture budget was raised, preserving the intended trimming assertion, and the complete rerun passed.
+
+- P4-07/P4-08 blocker evidence: `atlas-broker` validates/prepares typed plans and stores approval records, but there is no connected host-side executor for package installation or external coding-agent launch. The daemon has no self-update transaction that stages a copy, builds/tests it, asks for approval, atomically installs, checks service health, and restores the prior version on failure. Implementing these as direct host subprocesses from `atlas-agent` would bypass the still-unwired approval/broker orchestration and fail the stated safety boundary; therefore these checkboxes remain open rather than claiming a fake-complete workflow.
 
 
 ## Phase 2 report
