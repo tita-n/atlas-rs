@@ -3,7 +3,7 @@
 ## Current state
 
 - Phase 1: complete; all P1 checkboxes and ARCH-05/06/09 are ticked.
-- Next: Phase 3 (Guard and containment) per SPEC/PLAN; P3-01 through P3-09 done, continuing with P3-10.
+- Next: Phase 3 (Guard and containment) per SPEC/PLAN; P3-01 through P3-10 done, continuing with P3-11.
 - Session start: read `docs/SPEC.md`, `docs/PLAN.md`, and `docs/PROGRESS.md` before touching code.
 - New Rust workspace: `/home/titan/atlas-rust` (separate from the read-only TypeScript repo).
 - Toolchain: rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1 (3acc79c0f 2026-11-05).
@@ -57,6 +57,9 @@
 - `P3-09`: added `atlas-guard::hard_floor` with typed `HardFloorAction::{Ordinary, WipeDisk, WipePaths, EditSafetyData, ApplySelfChange, DisableContainment}`, `HardFloorKind::{DiskOrHomeWipe, SafetyDataEdit, SelfChange, DisableContainment}`, `SafetyComponent::{Guard, Broker, Audit}`, and `HardFloorContext` (rejects empty/relative home). `hard_floor_verdict` marks disk wipes; edits to guard/broker/audit data; self-changes; containment disablement; and path wipes that resolve to `/`, home, or an ancestor of home. Path resolution follows symlinks on the deepest existing prefix, normalizes `.`/`..` lexically, treats relative/empty/unresolvable paths (including symlink loops and permission errors) as catastrophic fail-closed, and compares components rather than text (`/home/tester2` is ordinary). `gate_with_hard_floor` runs the floor before autonomy: any hard-floor action returns `Ask` with `GateReason::HardFloor(kind)` at every autonomy level, even for ordinary-assessed or scoped-approved actions; non-floor actions delegate to `decide` and return `GateReason::Autonomy(reason)`. Tests: `crates/atlas-guard/tests/hard_floor.rs` (4 passed) covers all floor categories at all levels, non-floor autonomy delegation, typed Display/explanation, symlink/dot-dot/root/home resolution, component-wise home boundaries, nested catastrophic targets, empty/relative home errors, and fail-closed resolution. Full workspace checks passed: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` -> `passed=166 failed=0`.
 
 
+- `P3-10`: added `atlas-guard::dangerous_approval` with `DangerousApproval::{new, action, explanation, prompt, approve_with_voice, approve_with_password}` and `ApprovalPrompt::render`. Inputs require non-empty, control-character-free action/explanation (trimmed), `SafeWord` (exact constant-time comparison, redacted `Debug`), and `TypedPassword` (non-empty, control-free, redacted `Debug`). The rendered prompt places a plain-language explanation first, then explains the safe-word-plus-verified-voice route and typed-password fallback; it never includes the safe word or password. Primary route requires both exact safe word and `VoiceVerification::VerifiedOwner` from a `VoiceVerifier`; wrong safe word denies without calling the voice verifier, and a verified voice without the safe word is never accepted. Voice `NotVerified`/`Unavailable` deny closed. Fallback checks `TypedPassword` through a `PasswordAuthority` trait (keyring-backed implementation arrives in P3-11): `Ok(true)` approves, mismatch or authority error denies. Decisions expose approved/denied, route (`safe_word_with_verified_voice` or `typed_password_fallback`), and stable denial reason identifiers for later audit. Tests: `crates/atlas-guard/tests/dangerous_approval.rs` (4 passed) covers prompt/explanation validation, safe word/voice pairing, voice-alone rejection, unverified/unavailable voice, exact safe word matching, password fallback approval/mismatch/authority failure, redaction, and reason identifiers. Full workspace checks passed: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` -> `passed=170 failed=0`.
+
+
 ## Phase 2 report
 
 - Done with command/output evidence:
@@ -78,7 +81,7 @@
 ## Next
 
 1. Phase 2: continuing `atlas-llm` — mock-server streaming, tool-call assembly, cancellation, timeouts, retries/backoff, models.dev catalog/cache, setup key flow, reasoning stripping, reasoning-only retry, identity injection, fallback; mock-server proof.
-2. Phase 3: `P3-01` through `P3-09` done; continue with `P3-10` (dangerous approval) and the remaining approval/taint/audit tasks.
+2. Phase 3: `P3-01` through `P3-10` done; continue with `P3-11` (sudo password keyring) and the remaining taint/audit tasks.
 
 ## How to run
 

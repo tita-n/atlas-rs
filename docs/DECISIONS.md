@@ -529,3 +529,32 @@ explanation and `Display` text. Tests in `crates/atlas-guard/tests/hard_floor.rs
 root/home resolution, component-wise boundaries, nested lists, fail-closed loop,
 and context validation. Full workspace checks: `cargo fmt --check`,
 `cargo clippy --all-targets -- -D warnings`, `cargo test` -> `passed=166 failed=0`.
+
+## D034 — Dangerous approval ceremony and two-factor voice route
+
+`atlas-guard::dangerous_approval` models dangerous approval as an explicit
+ceremony around a `DangerousApproval` (trimmed, non-empty, control-free action
+text and plain-language explanation). `prompt()` renders the action and
+explanation first, then tells the user to say the safe word for verified voice
+or type the password fallback; neither the safe word nor any password is placed
+in the prompt.
+
+The primary route, `approve_with_voice`, requires both exact constant-time safe
+word match and a `VoiceVerifier` returning `VoiceVerification::VerifiedOwner`.
+A wrong/missing safe word denies before the verifier is invoked, so a verified
+voice alone is never accepted. `NotVerified` and `Unavailable` fail closed. The
+fallback, `approve_with_password`, checks a `TypedPassword` through the
+`PasswordAuthority` trait; only `Ok(true)` approves, and mismatch or authority
+errors deny. Stable route identifiers (`safe_word_with_verified_voice`,
+`typed_password_fallback`) and denial reasons (`safe_word_mismatch`,
+`voice_not_verified`, `voice_unavailable`, `password_mismatch`,
+`password_authority_unavailable`) are exposed for P3-15 audit recording.
+
+`SafeWord` and `TypedPassword` redact debug output (`[REDACTED]`), reject
+control characters, and expose no serialization. As SPEC notes, a recording can
+fool a voice check; the two-factor safe-word + verified-voice requirement and
+the password fallback keep voice alone from ever being proof, while liveness
+limitations belong to the Phase 6 voice pipeline. Tests:
+`crates/atlas-guard/tests/dangerous_approval.rs` (4 passed). Full workspace checks:
+`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` ->
+`passed=170 failed=0`.
