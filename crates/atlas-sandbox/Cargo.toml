@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 landlock.workspace = true
 libc.workspace = true
+nix = { workspace = true, features = ["process", "signal"] }
 seccompiler.workspace = true
 thiserror.workspace = true
 

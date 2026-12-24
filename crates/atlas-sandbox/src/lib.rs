@@ -7,8 +7,8 @@ mod routing;
 pub mod seccomp;
 
 pub use isolation::{
-    IsolationCheck, IsolationReport, ReadOnlyCommand, RefusingSandbox, SandboxCommand,
-    SandboxStart, VerifiedSandbox,
+    BoundedOutput, IsolationCheck, IsolationReport, ReadOnlyCommand, RefusingSandbox,
+    SandboxCommand, SandboxStart, VerifiedSandbox,
 };
 pub use landlock_policy::LandlockPolicy;
 pub use routing::{route_command, ExecutionRoute};
@@ -135,6 +135,8 @@ pub enum SandboxError {
         #[source]
         source: std::io::Error,
     },
+    #[error("sandbox command exceeded its runtime limit of {timeout_millis} ms")]
+    TimedOut { timeout_millis: u128 },
 }
 
 /// Validated description of one sandbox launch.

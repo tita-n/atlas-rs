@@ -3,7 +3,7 @@
 ## Current state
 
 - Phase 1: complete; all P1 checkboxes and ARCH-05/06/09 are ticked.
-- Next: Phase 4 (Tools and agent loop) per SPEC/PLAN; P4-01 done, continuing with P4-02.
+- Next: Phase 4 (Tools and agent loop) per SPEC/PLAN; P4-01 and P4-02 done, continuing with P4-03.
 - Session start: read `docs/SPEC.md`, `docs/PLAN.md`, and `docs/PROGRESS.md` before touching code.
 - New Rust workspace: `/home/titan/atlas-rust` (separate from the read-only TypeScript repo).
 - Toolchain: rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1 (3acc79c0f 2026-11-05).
@@ -79,6 +79,8 @@
 
 - `P4-01`: added workspace crate `atlas-tools` with typed `ToolRequest::{Shell, Read, Write, Edit, Search, SystemInfo}`, stable tool names, `ToolOutput`, and `ToolExecutor`. Shell requests execute only via `SandboxStart` and typed `SandboxCommand::Arbitrary`, so refusing containment cannot fall back to host shell execution; system-info disk details use the sandbox's fixed `ReadOnlyCommand::DiskFree`. Read/write/edit/search operate on workspace paths; path resolution canonicalizes existing prefixes, resolves symlinks, and rejects escapes (path boundaries are in place ahead of the P4-02 hardening pass). Edit replaces only one exact occurrence and fails without writing on zero/multiple matches. Search recursively walks regular files, skips symlinks and non-UTF-8 files, and reports `relative-path:line:text`. System info reports OS, CPU, memory, and disk. `crates/atlas-tools/tests/tools.rs` (3 passed) covers all six tools, real contained shell output, file writes/reads/search/edit, exact-match failures with unchanged contents, and workspace escape refusal. Full workspace checks passed: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` -> `passed=195 failed=0`. P4-02 remains responsible for explicit output-size/runtime caps and additional path-resolution regression coverage.
 
+- `P4-02`: added `ToolLimits` (default output cap 1 MiB, shell timeout 30 s) with validated custom limits; `ToolOutput` reports truncation. Reads retain at most cap+1 bytes before UTF-8-safe clipping; shell and fixed read-only disk-info commands use new `SandboxStart::execute_bounded`, with per-stream capped readers that continue draining, wall-clock polling, process-group timeout kill, and fail-closed behavior for arbitrary commands in refusing state. All tool output is clipped to the configured byte ceiling. Path tests verify absolute/relative containment, normalization of in-workspace `nested/../inside.txt`, and rejection of both `../` and symlink-to-outside reads without touching outside canaries. Tool tests (5 passed) verify shell output truncation, file-read cap, a 100 ms timeout, background-child pipe cleanup, and symlink/path escape refusal. Full checks passed on rerun: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` -> `passed=197 failed=0`. One earlier full-test attempt had a transient `ETXTBSY` in the unrelated fake-keyring test; its isolated rerun and the complete workspace rerun both passed. P4-03 is next.
+
 
 ## Phase 2 report
 
@@ -101,7 +103,7 @@
 ## Next
 
 1. Phase 2: continuing `atlas-llm` — mock-server streaming, tool-call assembly, cancellation, timeouts, retries/backoff, models.dev catalog/cache, setup key flow, reasoning stripping, reasoning-only retry, identity injection, fallback; mock-server proof.
-2. Phase 3: `P3-01` through `P3-PROOF` done; Phase 4: `P4-01` done, continuing with `P4-02` (path checks and output/runtime caps).
+2. Phase 3: `P3-01` through `P3-PROOF` done; Phase 4: `P4-01` and `P4-02` done, continuing with `P4-03` (bounded agent loop and repeated-failure detection).
 
 ## How to run
 

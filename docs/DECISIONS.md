@@ -718,3 +718,25 @@ Host full checks: `cargo fmt --check`,
 `cargo clippy --all-targets -- -D warnings`, `cargo test` ->
 `passed=192 failed=0`. This is container evidence, not a full VM proof, and
 end-to-end daemon/action orchestration remains absent.
+
+## D041 — Bounded tool execution with process-group timeout and byte-limited pipes
+
+P4-02 gives `atlas-tools::ToolExecutor` a default 1 MiB output ceiling and 30 s
+shell/runtime deadline; both can be overridden only with nonzero
+`ToolLimits`. `atlas-sandbox::SandboxStart::execute_bounded` executes typed
+requests, captures stdout and stderr on reader threads, retains no more than
+the configured bytes per stream while continuing to drain the pipes, and polls
+the child against a wall-clock deadline. The child starts in its own process
+group so a timeout kills the contained shell tree rather than leaving a
+background descendant alive. Refusing containment still rejects arbitrary
+commands and permits only the existing fixed read-only enum. Returned tool
+text is clipped at a UTF-8 boundary and carries a `truncated` flag.
+
+Workspace path resolution canonicalizes existing prefixes, resolves symlinks,
+normalizes `..` through filesystem resolution, and rejects targets outside the
+canonical workspace. Tests cover internal parent-segment normalization,
+symlink/parent escapes, shell/file output caps, a hard timeout, and cleanup of
+background pipe holders. Full checks: `cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings`, `cargo test` ->
+`passed=197 failed=0`. The tool executor and agent loop are not yet wired into
+the daemon; P4-03 adds the bounded orchestration loop.

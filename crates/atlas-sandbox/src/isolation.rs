@@ -6,15 +6,19 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
     command_from_args, route_command, BubblewrapSandbox, ExecutionRoute, SandboxError, SandboxSpec,
     PROBE_IN_SANDBOX_PATH,
 };
+use nix::sys::signal::{killpg, Signal};
+use nix::unistd::Pid;
 
 const ISOLATION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -96,6 +100,15 @@ pub enum SandboxCommand<'a> {
         args: &'a [&'a str],
     },
     ReadOnly(ReadOnlyCommand),
+}
+
+/// Process output captured with a per-stream byte limit.
+#[derive(Debug)]
+pub struct BoundedOutput {
+    pub status: std::process::ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub truncated: bool,
 }
 
 /// The fixed allowlist of read-only diagnostics runnable when containment is
@@ -314,6 +327,119 @@ impl SandboxStart {
             Self::Refusing(sandbox) => sandbox.execute(command),
         }
     }
+
+    /// Executes a typed command with a hard wall-clock limit and bounded
+    /// stdout/stderr capture. Excess output is drained but not retained.
+    pub fn execute_bounded(
+        &self,
+        command: &SandboxCommand<'_>,
+        timeout: Duration,
+        max_bytes_per_stream: usize,
+    ) -> Result<BoundedOutput, SandboxError> {
+        let (mut process, program) = match self {
+            Self::Verified(sandbox) => {
+                let (program, args) = match command {
+                    SandboxCommand::Arbitrary { program, args } => (*program, *args),
+                    SandboxCommand::ReadOnly(command) => (command.program(), command.args()),
+                };
+                (sandbox.sandbox.command(program, args), program.to_owned())
+            }
+            Self::Refusing(sandbox) => match command {
+                SandboxCommand::ReadOnly(read_only) => {
+                    let mut process = Command::new(read_only.program());
+                    process
+                        .args(read_only.args())
+                        .current_dir(sandbox.workspace())
+                        .env_clear()
+                        .env("LC_ALL", "C");
+                    (process, read_only.program().to_owned())
+                }
+                SandboxCommand::Arbitrary { .. } => {
+                    return Err(SandboxError::ContainmentUnavailable {
+                        reason: sandbox.reason().to_owned(),
+                    });
+                }
+            },
+        };
+        process
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = process
+            .spawn()
+            .map_err(|source| SandboxError::SpawnFailed { program, source })?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| SandboxError::SpawnFailed {
+                program: "sandbox stdout pipe".to_owned(),
+                source: std::io::Error::other("stdout pipe unavailable"),
+            })?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| SandboxError::SpawnFailed {
+                program: "sandbox stderr pipe".to_owned(),
+                source: std::io::Error::other("stderr pipe unavailable"),
+            })?;
+        let stdout_reader = thread::spawn(move || capture_bounded(stdout, max_bytes_per_stream));
+        let stderr_reader = thread::spawn(move || capture_bounded(stderr, max_bytes_per_stream));
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if started.elapsed() < timeout => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Ok(None) => {
+                    let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(SandboxError::TimedOut {
+                        timeout_millis: timeout.as_millis(),
+                    });
+                }
+                Err(source) => {
+                    let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(SandboxError::SpawnFailed {
+                        program: "sandbox child".to_owned(),
+                        source,
+                    });
+                }
+            }
+        };
+        let (stdout, stdout_truncated) = stdout_reader.join().unwrap_or_default();
+        let (stderr, stderr_truncated) = stderr_reader.join().unwrap_or_default();
+        Ok(BoundedOutput {
+            status,
+            stdout,
+            stderr,
+            truncated: stdout_truncated || stderr_truncated,
+        })
+    }
+}
+
+fn capture_bounded(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
+    let mut kept = Vec::with_capacity(limit.min(16 * 1024));
+    let mut truncated = false;
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => {
+                let keep = count.min(limit.saturating_sub(kept.len()));
+                kept.extend_from_slice(&buffer[..keep]);
+                truncated |= keep < count;
+            }
+        }
+    }
+    (kept, truncated)
 }
 
 fn run_read_only(workspace: &Path, command: ReadOnlyCommand) -> Result<Output, SandboxError> {

@@ -4,11 +4,12 @@
 //! are restricted to the configured workspace; P4-02 adds the shared output
 //! and runtime caps around this surface.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::time::{Duration, Instant};
 
-use atlas_sandbox::{ReadOnlyCommand, SandboxCommand, SandboxSpec, SandboxStart};
+use atlas_sandbox::{BoundedOutput, ReadOnlyCommand, SandboxCommand, SandboxSpec, SandboxStart};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +47,22 @@ pub struct ToolOutput {
     pub text: String,
     /// True when execution passed through verified sandbox containment.
     pub contained: bool,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolLimits {
+    pub max_output_bytes: usize,
+    pub shell_timeout: Duration,
+}
+
+impl Default for ToolLimits {
+    fn default() -> Self {
+        Self {
+            max_output_bytes: 1024 * 1024,
+            shell_timeout: Duration::from_secs(30),
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -62,6 +79,10 @@ pub enum ToolError {
     EditMatchCount { matches: usize },
     #[error("search query must not be empty")]
     EmptySearchQuery,
+    #[error("tool output limit and shell timeout must both be greater than zero")]
+    InvalidLimits,
+    #[error("tool exceeded its runtime limit of {timeout_millis} ms")]
+    TimedOut { timeout_millis: u128 },
     #[error("shell failed (exit {status:?}): {stderr}")]
     ShellFailed { status: Option<i32>, stderr: String },
     #[error("sandbox execution failed: {0}")]
@@ -77,10 +98,18 @@ pub enum ToolError {
 pub struct ToolExecutor {
     workspace: PathBuf,
     sandbox: SandboxStart,
+    limits: ToolLimits,
 }
 
 impl ToolExecutor {
     pub fn new(workspace: impl AsRef<Path>) -> Result<Self, ToolError> {
+        Self::with_limits(workspace, ToolLimits::default())
+    }
+
+    pub fn with_limits(workspace: impl AsRef<Path>, limits: ToolLimits) -> Result<Self, ToolError> {
+        if limits.max_output_bytes == 0 || limits.shell_timeout.is_zero() {
+            return Err(ToolError::InvalidLimits);
+        }
         let workspace = workspace
             .as_ref()
             .canonicalize()
@@ -92,7 +121,11 @@ impl ToolExecutor {
             SandboxSpec::new(&workspace)
                 .map_err(|_| ToolError::InvalidWorkspace(workspace.clone()))?,
         );
-        Ok(Self { workspace, sandbox })
+        Ok(Self {
+            workspace,
+            sandbox,
+            limits,
+        })
     }
 
     pub fn contained(&self) -> bool {
@@ -100,14 +133,24 @@ impl ToolExecutor {
     }
 
     pub fn execute(&self, request: ToolRequest) -> Result<ToolOutput, ToolError> {
-        match request {
+        let started = Instant::now();
+        let mut output = match request {
             ToolRequest::Shell { command } => self.shell(&command),
             ToolRequest::Read { path } => self.read(&path),
             ToolRequest::Write { path, content } => self.write(&path, &content),
             ToolRequest::Edit { path, old, new } => self.edit(&path, &old, &new),
             ToolRequest::Search { path, query } => self.search(&path, &query),
             ToolRequest::SystemInfo => self.system_info(),
+        }?;
+        if started.elapsed() > self.limits.shell_timeout {
+            return Err(ToolError::TimedOut {
+                timeout_millis: self.limits.shell_timeout.as_millis(),
+            });
         }
+        let (text, truncated) = cap_text(&output.text, self.limits.max_output_bytes);
+        output.text = text;
+        output.truncated |= truncated;
+        Ok(output)
     }
 
     fn shell(&self, command: &str) -> Result<ToolOutput, ToolError> {
@@ -115,19 +158,34 @@ impl ToolExecutor {
             program: "/bin/sh",
             args: &["-c", command],
         };
-        let output = self.sandbox.execute(&request)?;
+        let output = self
+            .sandbox
+            .execute_bounded(
+                &request,
+                self.limits.shell_timeout,
+                self.limits.max_output_bytes,
+            )
+            .map_err(map_sandbox_error)?;
         output_to_tool(output, self.sandbox.is_contained())
     }
 
     fn read(&self, path: &Path) -> Result<ToolOutput, ToolError> {
         let path = self.resolve_path(path)?;
-        let text = fs::read_to_string(&path).map_err(|source| ToolError::Io {
+        let file = File::open(&path).map_err(|source| ToolError::Io {
             path: path.clone(),
             source,
         })?;
+        let mut bytes = Vec::new();
+        file.take(self.limits.max_output_bytes.saturating_add(1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|source| ToolError::Io {
+                path: path.clone(),
+                source,
+            })?;
         Ok(ToolOutput {
-            text,
+            text: String::from_utf8_lossy(&bytes).into_owned(),
             contained: false,
+            truncated: bytes.len() > self.limits.max_output_bytes,
         })
     }
 
@@ -150,6 +208,7 @@ impl ToolExecutor {
                 display_relative(&self.workspace, &path)
             ),
             contained: false,
+            truncated: false,
         })
     }
 
@@ -174,6 +233,7 @@ impl ToolExecutor {
         Ok(ToolOutput {
             text: format!("edited {}", display_relative(&self.workspace, &path)),
             contained: false,
+            truncated: false,
         })
     }
 
@@ -207,6 +267,7 @@ impl ToolExecutor {
         Ok(ToolOutput {
             text: matches.join("\n"),
             contained: false,
+            truncated: false,
         })
     }
 
@@ -237,11 +298,17 @@ impl ToolExecutor {
             .join("\n");
         let disk = self
             .sandbox
-            .execute(&SandboxCommand::ReadOnly(ReadOnlyCommand::DiskFree))?;
+            .execute_bounded(
+                &SandboxCommand::ReadOnly(ReadOnlyCommand::DiskFree),
+                self.limits.shell_timeout,
+                self.limits.max_output_bytes,
+            )
+            .map_err(map_sandbox_error)?;
         let disk = output_to_tool(disk, self.sandbox.is_contained())?.text;
         Ok(ToolOutput {
             text: format!("OS: {os}\nCPU: {cpu}\nMemory:\n{memory}\nDisk:\n{disk}"),
             contained: self.sandbox.is_contained(),
+            truncated: false,
         })
     }
 
@@ -306,7 +373,7 @@ impl ToolExecutor {
     }
 }
 
-fn output_to_tool(output: Output, contained: bool) -> Result<ToolOutput, ToolError> {
+fn output_to_tool(output: BoundedOutput, contained: bool) -> Result<ToolOutput, ToolError> {
     if !output.status.success() {
         return Err(ToolError::ShellFailed {
             status: output.status.code(),
@@ -316,7 +383,28 @@ fn output_to_tool(output: Output, contained: bool) -> Result<ToolOutput, ToolErr
     Ok(ToolOutput {
         text: String::from_utf8_lossy(&output.stdout).into_owned(),
         contained,
+        truncated: output.truncated,
     })
+}
+
+fn map_sandbox_error(error: atlas_sandbox::SandboxError) -> ToolError {
+    match error {
+        atlas_sandbox::SandboxError::TimedOut { timeout_millis } => {
+            ToolError::TimedOut { timeout_millis }
+        }
+        other => ToolError::Sandbox(other),
+    }
+}
+
+fn cap_text(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_owned(), false);
+    }
+    let mut boundary = max_bytes;
+    while !text.is_char_boundary(boundary) {
+        boundary = boundary.saturating_sub(1);
+    }
+    (text[..boundary].to_owned(), true)
 }
 
 fn collect_files(path: &Path, files: &mut Vec<PathBuf>) -> Result<(), ToolError> {

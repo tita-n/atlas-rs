@@ -207,6 +207,7 @@ version = "0.1.0"
 dependencies = [
  "landlock",
  "libc",
+ "nix",
  "ring",
  "seccompiler",
  "tempfile",
