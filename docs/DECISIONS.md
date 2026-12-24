@@ -258,3 +258,45 @@ capabilities are dropped last before `--`, `--disable-userns` blocks nested
 user namespaces, and `/run` is never mounted so D-Bus, SSH-agent, Wayland, and
 container sockets are absent. Integration probes from inside the sandbox
 observe `NoNewPrivs: 1` and all capability sets zero.
+
+## D026 — Seccomp and Landlock layers
+
+Studied Codex CLI's Linux sandbox (`codex-rs/linux-sandbox/src/seccomp.rs` and
+its historical Landlock code) and the installed crate sources for
+`seccompiler 0.5.0` and `landlock 0.4.8`. Because the workspace forbids
+`unsafe`, the two layers run in a dedicated `atlas-sandbox-helper` binary
+mounted read-only at `/opt/atlas/atlas-sandbox-helper` inside bubblewrap. The
+helper validates its request, applies Landlock and then seccomp to itself, and
+`exec`s the requested command, so the parent process never installs an
+irreversible filter on itself.
+
+Seccomp denies `ptrace`, `process_vm_readv`, `process_vm_writev`,
+`request_key`, and `io_uring_setup`/`io_uring_enter`/`io_uring_register` with
+`EPERM` in every mode, including x32 syscall aliases on x86_64.
+`NetworkRestricted` additionally allows `socket` and `socketpair` only for
+`AF_UNIX` and returns `EPERM` for every other address family;
+`NetworkAllowed` skips that socket-family check while keeping the baseline
+denials. Generic `connect`/`bind`/`sendto` calls are not blocked because they
+are also used by AF_UNIX IPC (glibc/Python implement `send` via `sendto`), and
+`io_uring` is denied so it cannot create sockets behind `socket`'s back.
+
+Landlock uses `ABI::V5` and `CompatLevel::BestEffort`, grants read/execute on
+`/` and read-write access only to the canonical workspace, `/tmp`, and `/dev`,
+and sets `no_new_privs`. Enforcement fails closed unless the kernel reports
+`RulesetStatus::FullyEnforced` and `no_new_privs`. Writable roots reject
+relative, missing, non-file/non-directory paths and `/`, `/proc`, and `/sys`
+with `InvalidLandlockPath`. The helper exits with `HELPER_EXIT_CODE` (125) on
+invalid arguments, enforcement failure, or `exec` failure; bubblewrap mounts
+the helper read-only and invokes it with the validated workspace and network
+mode.
+
+`crates/atlas-sandbox/tests/seccomp_landlock.rs` (6 passed) proves
+`AF_INET` socket creation returns `EPERM` while AF_UNIX socketpair send/recv
+works, `NetworkAllowed` keeps `AF_INET` available while `ptrace` is denied,
+writes and truncates outside the workspace are denied while outside reads,
+workspace writes/truncates, and `/dev/null` still work, invalid helper requests
+never execute the command, and a real layered bubblewrap run observes
+`NoNewPrivs: 1`, `Seccomp: 2`, denied `AF_INET`, allowed `AF_UNIX`, writable
+workspace and private `/tmp`, with host `/tmp` untouched. Full workspace checks
+passed: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+`cargo test` -> `passed=127 failed=0`.

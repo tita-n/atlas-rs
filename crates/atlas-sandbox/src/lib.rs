@@ -1,4 +1,10 @@
-//! Bubblewrap containment for command execution.
+//! Bubblewrap containment for command execution, with seccomp and Landlock
+//! layers applied by a dedicated helper before `exec`.
+
+mod landlock_policy;
+pub mod seccomp;
+
+pub use landlock_policy::LandlockPolicy;
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -15,6 +21,12 @@ pub const SANDBOX_PATH: &str = "/usr/bin:/bin";
 pub const SANDBOX_HOME: &str = "/tmp/atlas-home";
 /// Private in-sandbox temporary directory.
 pub const SANDBOX_TMPDIR: &str = "/tmp";
+/// Executable name of the seccomp/Landlock helper.
+pub const HELPER_BINARY: &str = "atlas-sandbox-helper";
+/// Fixed in-sandbox path where the helper is mounted read-only.
+pub const HELPER_IN_SANDBOX_PATH: &str = "/opt/atlas/atlas-sandbox-helper";
+/// Exit code used by the helper for any validation, enforcement, or exec failure.
+pub const HELPER_EXIT_CODE: i32 = 125;
 
 /// Every bwrap flag this crate emits, checked against the installed binary's
 /// `--help` before a sandbox is created.
@@ -45,7 +57,16 @@ pub const VERIFIED_BWRAP_FLAGS: &[&str] = &[
 const FORBIDDEN_WORKSPACE_PREFIXES: &[&str] = &[
     "/proc", "/sys", "/dev", "/usr", "/etc", "/run", "/boot", "/bin", "/sbin", "/lib", "/lib64",
 ];
-const FORBIDDEN_WORKSPACE_EXACT: &[&str] = &["/", "/tmp", "/var", "/var/tmp", "/home", "/root"];
+const FORBIDDEN_WORKSPACE_EXACT: &[&str] = &[
+    "/",
+    "/tmp",
+    "/var",
+    "/var/tmp",
+    "/home",
+    "/root",
+    "/opt",
+    "/opt/atlas",
+];
 const FORBIDDEN_TOOLCHAIN_PREFIXES: &[&str] = &["/proc", "/sys", "/dev", "/run", "/etc"];
 
 const SYSTEM_READ_ALIASES: &[&str] = &["/bin", "/sbin", "/lib", "/lib64"];
@@ -83,6 +104,14 @@ pub enum SandboxError {
     BwrapUnavailable { reason: String },
     #[error("installed bubblewrap does not support required flag {flag}")]
     UnsupportedBwrapFlag { flag: &'static str },
+    #[error("invalid Landlock writable path {path}: {reason}")]
+    InvalidLandlockPath { path: PathBuf, reason: String },
+    #[error("Landlock could not be enforced: {reason}")]
+    LandlockUnavailable { reason: String },
+    #[error("seccomp filter could not be installed: {reason}")]
+    SeccompUnavailable { reason: String },
+    #[error("sandbox helper unavailable: {reason}")]
+    HelperUnavailable { reason: String },
 }
 
 /// Validated description of one sandbox launch.
@@ -144,10 +173,11 @@ pub struct BubblewrapSandbox {
 }
 
 impl BubblewrapSandbox {
-    /// Verifies bubblewrap and every flag used, then builds the base argv.
+    /// Verifies bubblewrap and the helper binary, then builds the base argv.
     pub fn new(spec: SandboxSpec) -> Result<Self, SandboxError> {
         verify_bwrap_installation()?;
-        let args = build_base_args(&spec)?;
+        let helper = resolve_helper_binary()?;
+        let args = build_base_args(&spec, &helper)?;
         Ok(Self { spec, args })
     }
 
@@ -161,9 +191,22 @@ impl BubblewrapSandbox {
     }
 
     /// Builds a command that runs `program` with `args` inside the sandbox.
+    ///
+    /// Bubblewrap establishes the namespace and mount view, then the mounted
+    /// helper applies Landlock and seccomp before `exec`ing `program`.
     pub fn command(&self, program: &str, args: &[&str]) -> Command {
         let mut command = Command::new(BWRAP_PATH);
         command.args(&self.args);
+        command.arg(HELPER_IN_SANDBOX_PATH);
+        command.arg("--workspace");
+        command.arg(&self.spec.workspace);
+        command.arg("--network");
+        command.arg(if self.spec.network {
+            "enabled"
+        } else {
+            "isolated"
+        });
+        command.arg("--");
         command.arg(program);
         command.args(args);
         command
@@ -267,6 +310,41 @@ fn invalid_toolchain(path: &Path, reason: impl Into<String>) -> SandboxError {
     }
 }
 
+fn resolve_helper_binary() -> Result<PathBuf, SandboxError> {
+    let current = std::env::current_exe().map_err(|error| SandboxError::HelperUnavailable {
+        reason: format!("cannot locate current executable: {error}"),
+    })?;
+    let Some(directory) = current.parent() else {
+        return Err(SandboxError::HelperUnavailable {
+            reason: format!("{} has no parent directory", current.display()),
+        });
+    };
+
+    // Test executables may live a few levels below the target directory
+    // (`deps/` or Cargo's build artifact directories); installed binaries and
+    // the helper share one directory. Search ancestors only, stopping well
+    // before the filesystem root.
+    for ancestor in directory.ancestors().take(6) {
+        let candidate = ancestor.join(HELPER_BINARY);
+        let Ok(metadata) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if !metadata.file_type().is_symlink()
+            && metadata.is_file()
+            && metadata.permissions().mode() & 0o111 != 0
+        {
+            return Ok(candidate);
+        }
+    }
+
+    Err(SandboxError::HelperUnavailable {
+        reason: format!(
+            "{HELPER_BINARY} not found as a regular executable in an ancestor of {}",
+            directory.display()
+        ),
+    })
+}
+
 fn verify_bwrap_installation() -> Result<(), SandboxError> {
     let metadata = fs::symlink_metadata(BWRAP_PATH).map_err(bwrap_error)?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -314,7 +392,7 @@ fn verify_bwrap_help(help: &str) -> Result<(), SandboxError> {
     Ok(())
 }
 
-fn build_base_args(spec: &SandboxSpec) -> Result<Vec<OsString>, SandboxError> {
+fn build_base_args(spec: &SandboxSpec, helper: &Path) -> Result<Vec<OsString>, SandboxError> {
     let mut args = Vec::new();
     push_args(
         &mut args,
@@ -383,6 +461,14 @@ fn build_base_args(spec: &SandboxSpec) -> Result<Vec<OsString>, SandboxError> {
             append_readonly_path(&mut args, path)?;
         }
     }
+
+    push_args(&mut args, &["--dir", "/opt/atlas"]);
+    push_bind(
+        &mut args,
+        "--ro-bind",
+        helper,
+        Path::new(HELPER_IN_SANDBOX_PATH),
+    );
 
     push_bind(&mut args, "--bind", &spec.workspace, &spec.workspace);
     for path in &spec.toolchain_paths {

@@ -24,6 +24,9 @@ thiserror = "2.0.21"
 url = "2.5.9"
 rpassword = "7.5.5"
 tracing = "0.1.45"
+libc = "0.2.192"
+landlock = "0.4.8"
+seccompiler = "0.5.0"
 tracing-subscriber = { version = "0.3.24", features = ["fmt", "json", "env-filter"] }
 regex = "1.13.2"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "sync", "time"] }
