@@ -95,6 +95,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "atlas-broker"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "atlas-cli"
 version = "0.1.0"
 dependencies = [

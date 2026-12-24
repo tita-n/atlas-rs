@@ -71,7 +71,7 @@ until that check is actually performed.
 - [x] `P3-02` Study seccomp and Landlock as in Codex CLI (written in Rust).
 - [x] `P3-03` Verify isolation from inside at every start; if containment fails, refuse all but a fixed read-only command list and say why; never silently fall back to the host.
 - [x] `P3-04` Do not rely on command-text matching (`cd /; rm -rf *`, base64 pipes, and similar).
-- [ ] `P3-05` Broker exposes typed actions (install package, enable service, allow network to host, add folder, run as root) rather than free-form shell where possible.
+- [x] `P3-05` Broker exposes typed actions (install package, enable service, allow network to host, add folder, run as root) rather than free-form shell where possible.
 - [ ] `P3-06` Grants are given once, listed, and revocable; a free-form root command is shown in full and approved each time.
 - [ ] `P3-07` Autonomy levels: confirm-all (default), scoped (approve a task scope once), unattended.
 - [ ] `P3-08` Lowering autonomy shows a red warning and requires typed confirmation; setting is stored tamper-evidently.

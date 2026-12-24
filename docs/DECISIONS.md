@@ -351,3 +351,39 @@ containment cwd-changing `rm -rf` and base64-decoded payloads targeting a host
 canary path can write only workspace markers while the host canary remains
 byte-identical. Safe test fixtures are guarded to stay under the temp directory
 and outside HOME and the repository.
+
+## D029 — Typed broker actions instead of free-form shell strings
+
+A new `atlas-broker` workspace crate exposes a closed `BrokerAction` enum
+(`install_package`, `enable_service`, `allow_network_to_host`, `add_folder`,
+`run_as_root`) serialized as strict JSON tagged by `action` with unknown fields
+rejected. `Broker::prepare` validates every variant again before producing a
+`PreparedAction` whose `BrokerEffect` is either an exact absolute-program argv,
+a typed sandbox network grant, or a typed sandbox folder grant; no variant
+contains a broker-constructed shell command.
+
+Package installation always invokes `/usr/bin/dnf install --assumeyes <pkg>`
+with a length-bounded allowlist package name that cannot begin with `-` or
+contain path/shell/whitespace characters. Enabling a service normalizes a bare
+name to `.service`, rejects non-service unit suffixes, whitespace, paths,
+control characters, option-like or empty/template inputs, and invokes
+`/usr/bin/systemctl enable --now <unit>`. Both command displays are fully
+POSIX single-quoted. Network grants parse canonical IPv4/IPv6 or validated
+lowercase ASCII DNS names and require port `1..=65535` (serialized `u16`,
+with zero rejected); they produce policy data only and no command. Folder
+grants require an absolute existing directory without `.`/`..` components,
+canonicalize symlinks, and reject the filesystem root, system directories,
+shared top-level directories (including `/tmp` and `/home` themselves), and
+the whole home directory or its ancestors.
+
+`run_as_root` is argv-only: it requires an existing executable absolute
+program with no dot components and at most 128 NUL-free arguments/4096 bytes
+each/64 KiB total, preserves every argument byte-for-byte, never inserts a
+shell, and renders the exact command POSIX-quoted for display. Directly
+constructed or structurally deserialized enums are revalidated by
+`Broker::prepare`, so callers cannot bypass semantic checks. Planning does not
+execute privileged operations; grant persistence/revocation and approval
+enforcement belong to `P3-06`. `crates/atlas-broker/tests/typed_actions.rs`
+(5 passed) covers the closed action set, strict JSON rejection, fixed argv
+construction, malicious input rejection, typed grants, revalidation, and root
+argv preservation; full workspace checks passed with `passed=148 failed=0`.
