@@ -1,0 +1,22 @@
+[package]
+name = "atlas-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+atlas-llm = { path = "../atlas-llm" }
+atlas-tools = { path = "../atlas-tools" }
+async-trait.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

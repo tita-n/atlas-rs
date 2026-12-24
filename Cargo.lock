@@ -95,6 +95,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "atlas-agent"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "atlas-llm",
+ "atlas-tools",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "atlas-broker"
 version = "0.1.0"
 dependencies = [

@@ -740,3 +740,18 @@ background pipe holders. Full checks: `cargo fmt --check`,
 `cargo clippy --all-targets -- -D warnings`, `cargo test` ->
 `passed=197 failed=0`. The tool executor and agent loop are not yet wired into
 the daemon; P4-03 adds the bounded orchestration loop.
+
+## D042 — Bounded agent loop and failure identity
+
+P4-03 implements the gather/model/tool/repeat loop as the `atlas-agent` library,
+using the existing `Provider` abstraction and the typed `atlas-tools` surface.
+The model-step cap is checked before executing a tool response that would need
+another model turn, preventing side effects when no follow-up step can occur.
+Repeated failures are identified by the tool name and serialized arguments,
+excluding provider-generated call IDs so retries with fresh IDs still match.
+Successful calls clear their corresponding failure count. Caller-provided
+system/user context is preserved; P4-04 will add bounded context fitting
+without dropping the user's instructions. The daemon does not yet construct or
+invoke this library. Full checks: `cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings`, `cargo test` ->
+`passed=202 failed=0`.

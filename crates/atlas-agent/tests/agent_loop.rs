@@ -1,0 +1,275 @@
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use atlas_agent::{Agent, AgentConfig, AgentError};
+use atlas_llm::{
+    CancellationToken, CompletionRequest, CompletionResponse, FinishReason, Message, Provider,
+    ProviderError, ProviderStream, Role, ToolCall,
+};
+
+#[derive(Clone)]
+struct ScriptedProvider {
+    responses: Arc<Mutex<VecDeque<CompletionResponse>>>,
+    requests: Arc<Mutex<Vec<CompletionRequest>>>,
+}
+
+impl ScriptedProvider {
+    fn new(responses: impl IntoIterator<Item = CompletionResponse>) -> Self {
+        Self {
+            responses: Arc::new(Mutex::new(responses.into_iter().collect())),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn request_count(&self) -> usize {
+        self.requests.lock().expect("request lock").len()
+    }
+}
+
+#[async_trait]
+impl Provider for ScriptedProvider {
+    fn id(&self) -> &'static str {
+        "scripted"
+    }
+
+    async fn complete_with_cancel(
+        &self,
+        request: CompletionRequest,
+        _cancel: CancellationToken,
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.requests.lock().expect("request lock").push(request);
+        self.responses
+            .lock()
+            .expect("response lock")
+            .pop_front()
+            .ok_or_else(|| ProviderError::InvalidConfig("script exhausted".to_owned()))
+    }
+
+    async fn stream_with_cancel(
+        &self,
+        _request: CompletionRequest,
+        _cancel: CancellationToken,
+    ) -> Result<ProviderStream, ProviderError> {
+        Err(ProviderError::InvalidConfig(
+            "streaming is not used by these loop tests".to_owned(),
+        ))
+    }
+}
+
+fn completion(content: &str, tool_calls: Vec<ToolCall>) -> CompletionResponse {
+    CompletionResponse {
+        content: content.to_owned(),
+        reasoning: String::new(),
+        tool_calls,
+        finish_reason: if content.is_empty() {
+            FinishReason::ToolCalls
+        } else {
+            FinishReason::Stop
+        },
+    }
+}
+
+fn call(name: &str, arguments: serde_json::Value) -> ToolCall {
+    ToolCall {
+        id: format!("call-{name}"),
+        name: name.to_owned(),
+        arguments,
+    }
+}
+
+#[tokio::test]
+async fn gathers_context_executes_tool_and_returns_followup_answer() {
+    let root = tempfile::tempdir().expect("workspace");
+    let provider = ScriptedProvider::new([
+        completion(
+            "",
+            vec![call(
+                "write",
+                serde_json::json!({"path":"result.txt","content":"created by tool"}),
+            )],
+        ),
+        completion("The file was created and verified.", vec![]),
+    ]);
+    let agent = Agent::new(
+        Arc::new(provider.clone()),
+        root.path(),
+        AgentConfig {
+            model: "test-model".to_owned(),
+            max_steps: 4,
+            repeated_failure_limit: 2,
+        },
+    )
+    .expect("agent");
+
+    let result = agent
+        .run_with_context(vec![
+            Message::text(Role::System, "Preserve this operator constraint."),
+            Message::text(Role::User, "Create result.txt with a short note."),
+        ])
+        .await
+        .expect("run");
+    assert_eq!(result.answer, "The file was created and verified.");
+    assert_eq!(result.steps, 2);
+    assert_eq!(result.tool_calls, 1);
+    assert_eq!(provider.request_count(), 2);
+    let requests = provider.requests.lock().expect("request lock");
+    assert!(requests[0]
+        .messages
+        .iter()
+        .any(|message| message.content == "Preserve this operator constraint."));
+    assert!(requests[1]
+        .messages
+        .iter()
+        .any(|message| message.content == "Preserve this operator constraint."));
+    assert_eq!(
+        requests[0]
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ToolRequestNames::EXPECTED
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("result.txt")).expect("created file"),
+        "created by tool"
+    );
+}
+
+struct ToolRequestNames;
+
+impl ToolRequestNames {
+    const EXPECTED: [&'static str; 6] = ["shell", "read", "write", "edit", "search", "system_info"];
+}
+
+#[tokio::test]
+async fn max_step_limit_stops_before_an_extra_tool_execution() {
+    let root = tempfile::tempdir().expect("workspace");
+    let provider = ScriptedProvider::new([completion(
+        "",
+        vec![call(
+            "write",
+            serde_json::json!({"path":"should-not-exist","content":"no"}),
+        )],
+    )]);
+    let agent = Agent::new(
+        Arc::new(provider.clone()),
+        root.path(),
+        AgentConfig {
+            model: "test-model".to_owned(),
+            max_steps: 1,
+            repeated_failure_limit: 2,
+        },
+    )
+    .expect("agent");
+    assert!(matches!(
+        agent.run("do it").await,
+        Err(AgentError::StepLimit { max_steps: 1 })
+    ));
+    assert!(!root.path().join("should-not-exist").exists());
+    assert_eq!(provider.request_count(), 1);
+}
+
+#[tokio::test]
+async fn repeated_identical_tool_failures_stop_the_loop() {
+    let root = tempfile::tempdir().expect("workspace");
+    let repeated = call(
+        "edit",
+        serde_json::json!({"path":"missing.txt","old":"x","new":"y"}),
+    );
+    let provider = ScriptedProvider::new([
+        completion("", vec![repeated.clone()]),
+        completion(
+            "",
+            vec![ToolCall {
+                id: "different-call-id".to_owned(),
+                ..repeated
+            }],
+        ),
+        completion("should never be requested", vec![]),
+    ]);
+    let agent = Agent::new(
+        Arc::new(provider.clone()),
+        root.path(),
+        AgentConfig {
+            model: "test-model".to_owned(),
+            max_steps: 5,
+            repeated_failure_limit: 2,
+        },
+    )
+    .expect("agent");
+    assert!(matches!(
+        agent.run("edit the file").await,
+        Err(AgentError::RepeatedFailure { tool, failures })
+            if tool == "edit" && failures == 2
+    ));
+    assert_eq!(provider.request_count(), 2);
+}
+
+#[tokio::test]
+async fn malformed_and_unknown_tool_calls_are_reported_to_model() {
+    let root = tempfile::tempdir().expect("workspace");
+    let provider = ScriptedProvider::new([
+        completion(
+            "",
+            vec![
+                call("unknown", serde_json::json!({})),
+                call("read", serde_json::json!({"path":false})),
+            ],
+        ),
+        completion("I cannot run that tool.", vec![]),
+    ]);
+    let agent = Agent::new(
+        Arc::new(provider.clone()),
+        root.path(),
+        AgentConfig {
+            model: "test-model".to_owned(),
+            max_steps: 3,
+            repeated_failure_limit: 2,
+        },
+    )
+    .expect("agent");
+    let result = agent.run("try unknown tool").await.expect("run");
+    assert_eq!(result.answer, "I cannot run that tool.");
+    assert_eq!(result.tool_calls, 2);
+    let requests = provider.requests.lock().expect("request lock");
+    assert!(requests[1]
+        .messages
+        .iter()
+        .any(|message| message.role == Role::Tool && message.content.contains("unknown tool")));
+    assert!(requests[1].messages.iter().any(|message| {
+        message.role == Role::Tool && message.content.contains("required string argument")
+    }));
+}
+
+#[test]
+fn config_rejects_zero_step_or_repeat_limits() {
+    let root = tempfile::tempdir().expect("workspace");
+    let provider = ScriptedProvider::new([]);
+    let error = Agent::new(
+        Arc::new(provider),
+        root.path(),
+        AgentConfig {
+            model: "test-model".to_owned(),
+            max_steps: 0,
+            repeated_failure_limit: 1,
+        },
+    )
+    .err()
+    .expect("zero steps rejected");
+    assert!(matches!(error, AgentError::InvalidConfig { .. }));
+
+    let provider = ScriptedProvider::new([]);
+    let error = Agent::new(
+        Arc::new(provider),
+        root.path(),
+        AgentConfig {
+            model: "test-model".to_owned(),
+            max_steps: 1,
+            repeated_failure_limit: 0,
+        },
+    )
+    .err()
+    .expect("zero repeat limit rejected");
+    assert!(matches!(error, AgentError::InvalidConfig { .. }));
+}

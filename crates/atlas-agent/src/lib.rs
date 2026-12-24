@@ -1,0 +1,307 @@
+//! Bounded gather/model/tool/repeat loop for Atlas.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use atlas_llm::{
+    CompletionRequest, Message, Provider, ProviderError, Role, ToolCall, ToolDefinition,
+};
+use atlas_tools::{ToolExecutor, ToolRequest};
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentConfig {
+    pub model: String,
+    pub max_steps: usize,
+    pub repeated_failure_limit: usize,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            model: "default".to_owned(),
+            max_steps: 12,
+            repeated_failure_limit: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentResult {
+    pub answer: String,
+    pub steps: usize,
+    pub tool_calls: usize,
+}
+
+#[derive(Debug, Error)]
+pub enum AgentError {
+    #[error("invalid agent configuration: {reason}")]
+    InvalidConfig { reason: &'static str },
+    #[error("model provider failed: {0}")]
+    Provider(#[from] ProviderError),
+    #[error("agent reached the configured limit of {max_steps} model steps")]
+    StepLimit { max_steps: usize },
+    #[error("agent context must include at least one user message")]
+    MissingUserMessage,
+    #[error("tool {tool} failed identically {failures} times; stopping the loop")]
+    RepeatedFailure { tool: String, failures: usize },
+    #[error("tool call {name} has invalid arguments: {reason}")]
+    InvalidToolArguments { name: String, reason: &'static str },
+    #[error("tool call arguments could not be serialized")]
+    SerializeToolCall,
+    #[error("tool executor could not be initialized: {0}")]
+    ToolExecutor(#[from] atlas_tools::ToolError),
+}
+
+pub struct Agent {
+    provider: Arc<dyn Provider>,
+    tools: ToolExecutor,
+    config: AgentConfig,
+}
+
+impl Agent {
+    pub fn new(
+        provider: Arc<dyn Provider>,
+        workspace: impl AsRef<Path>,
+        config: AgentConfig,
+    ) -> Result<Self, AgentError> {
+        if config.model.trim().is_empty() {
+            return Err(AgentError::InvalidConfig {
+                reason: "model must not be empty",
+            });
+        }
+        if config.max_steps == 0 {
+            return Err(AgentError::InvalidConfig {
+                reason: "max_steps must be greater than zero",
+            });
+        }
+        if config.repeated_failure_limit == 0 {
+            return Err(AgentError::InvalidConfig {
+                reason: "repeated_failure_limit must be greater than zero",
+            });
+        }
+        Ok(Self {
+            provider,
+            tools: ToolExecutor::new(workspace)?,
+            config,
+        })
+    }
+
+    pub async fn run(&self, user_input: &str) -> Result<AgentResult, AgentError> {
+        self.run_with_context(vec![Message::text(Role::User, user_input)])
+            .await
+    }
+
+    /// Continues from caller-supplied context, preserving all messages between
+    /// model turns and appending tool call/result messages as the loop runs.
+    pub async fn run_with_context(
+        &self,
+        mut messages: Vec<Message>,
+    ) -> Result<AgentResult, AgentError> {
+        if !messages.iter().any(|message| message.role == Role::User) {
+            return Err(AgentError::MissingUserMessage);
+        }
+        let definitions = tool_definitions();
+        let mut steps = 0usize;
+        let mut tool_calls = 0usize;
+        let mut failing_calls: BTreeMap<String, usize> = BTreeMap::new();
+
+        loop {
+            if steps >= self.config.max_steps {
+                return Err(AgentError::StepLimit {
+                    max_steps: self.config.max_steps,
+                });
+            }
+            let request = CompletionRequest {
+                model: self.config.model.clone(),
+                messages: messages.clone(),
+                max_tokens: None,
+                temperature: None,
+                tools: definitions.clone(),
+            };
+            let response = self
+                .provider
+                .complete_with_cancel(request, CancellationToken::new())
+                .await?;
+            steps += 1;
+            if response.tool_calls.is_empty() {
+                return Ok(AgentResult {
+                    answer: response.content,
+                    steps,
+                    tool_calls,
+                });
+            }
+            if steps >= self.config.max_steps {
+                return Err(AgentError::StepLimit {
+                    max_steps: self.config.max_steps,
+                });
+            }
+
+            let assistant_calls = serde_json::to_string(
+                &response
+                    .tool_calls
+                    .iter()
+                    .map(|call| {
+                        serde_json::json!({
+                            "id": call.id,
+                            "name": call.name,
+                            "arguments": call.arguments,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(|_| AgentError::SerializeToolCall)?;
+            messages.push(Message::text(
+                Role::Assistant,
+                format!("tool_calls={assistant_calls}"),
+            ));
+
+            for call in response.tool_calls {
+                tool_calls += 1;
+                let key = serde_json::to_string(&serde_json::json!({
+                    "name": call.name,
+                    "arguments": call.arguments,
+                }))
+                .map_err(|_| AgentError::SerializeToolCall)?;
+                let result = self.execute_tool_call(&call);
+                match result {
+                    Ok(text) => {
+                        failing_calls.remove(&key);
+                        messages.push(tool_message(&call, &text));
+                    }
+                    Err(error) => {
+                        let failures = failing_calls.entry(key).or_default();
+                        *failures += 1;
+                        let error_text = error.to_string();
+                        messages.push(tool_message(&call, &format!("Tool error: {error_text}")));
+                        if *failures >= self.config.repeated_failure_limit {
+                            return Err(AgentError::RepeatedFailure {
+                                tool: call.name,
+                                failures: *failures,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn execute_tool_call(&self, call: &ToolCall) -> Result<String, AgentError> {
+        let request = request_from_call(call)?;
+        let output = self.tools.execute(request)?;
+        let truncation = if output.truncated {
+            "\n[tool output truncated]"
+        } else {
+            ""
+        };
+        Ok(format!("{}{}", output.text, truncation))
+    }
+}
+
+fn tool_message(call: &ToolCall, content: &str) -> Message {
+    Message::text(
+        Role::Tool,
+        format!("tool={} id={}\n{content}", call.name, call.id),
+    )
+}
+
+fn request_from_call(call: &ToolCall) -> Result<ToolRequest, AgentError> {
+    let invalid = |reason| AgentError::InvalidToolArguments {
+        name: call.name.clone(),
+        reason,
+    };
+    let object = call
+        .arguments
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    let string = |key: &'static str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| invalid("required string argument is missing"))
+    };
+    match call.name.as_str() {
+        "shell" => Ok(ToolRequest::Shell {
+            command: string("command")?.to_owned(),
+        }),
+        "read" => Ok(ToolRequest::Read {
+            path: string("path")?.into(),
+        }),
+        "write" => Ok(ToolRequest::Write {
+            path: string("path")?.into(),
+            content: string("content")?.to_owned(),
+        }),
+        "edit" => Ok(ToolRequest::Edit {
+            path: string("path")?.into(),
+            old: string("old")?.to_owned(),
+            new: string("new")?.to_owned(),
+        }),
+        "search" => Ok(ToolRequest::Search {
+            path: string("path")?.into(),
+            query: string("query")?.to_owned(),
+        }),
+        "system_info" => Ok(ToolRequest::SystemInfo),
+        _ => Err(invalid("unknown tool name")),
+    }
+}
+
+fn tool_definitions() -> Vec<ToolDefinition> {
+    let schema = |required: &[&str], properties: serde_json::Value| {
+        serde_json::json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false
+        })
+    };
+    vec![
+        ToolDefinition {
+            name: "shell".to_owned(),
+            description: "Run a shell command inside verified Atlas containment.".to_owned(),
+            parameters: schema(
+                &["command"],
+                serde_json::json!({"command":{"type":"string"}}),
+            ),
+        },
+        ToolDefinition {
+            name: "read".to_owned(),
+            description: "Read a UTF-8 text file inside the workspace.".to_owned(),
+            parameters: schema(&["path"], serde_json::json!({"path":{"type":"string"}})),
+        },
+        ToolDefinition {
+            name: "write".to_owned(),
+            description: "Write text to a file inside the workspace.".to_owned(),
+            parameters: schema(
+                &["path", "content"],
+                serde_json::json!({"path":{"type":"string"},"content":{"type":"string"}}),
+            ),
+        },
+        ToolDefinition {
+            name: "edit".to_owned(),
+            description: "Replace one exact text match; zero or multiple matches fail.".to_owned(),
+            parameters: schema(
+                &["path", "old", "new"],
+                serde_json::json!({
+                    "path":{"type":"string"},
+                    "old":{"type":"string"},
+                    "new":{"type":"string"}
+                }),
+            ),
+        },
+        ToolDefinition {
+            name: "search".to_owned(),
+            description: "Find a literal string in workspace files.".to_owned(),
+            parameters: schema(
+                &["path", "query"],
+                serde_json::json!({"path":{"type":"string"},"query":{"type":"string"}}),
+            ),
+        },
+        ToolDefinition {
+            name: "system_info".to_owned(),
+            description: "Report OS, CPU, memory, and disk information.".to_owned(),
+            parameters: schema(&[], serde_json::json!({})),
+        },
+    ]
+}
