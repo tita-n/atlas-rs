@@ -263,7 +263,7 @@ async fn context_budget_drops_old_assistant_tool_history_but_keeps_instructions(
             model: "test-model".to_owned(),
             max_steps: 2,
             repeated_failure_limit: 2,
-            max_context_tokens: 32,
+            max_context_tokens: 80,
         },
     )
     .expect("agent");
@@ -356,6 +356,76 @@ async fn verified_run_checks_real_file_and_command_state_before_final_answer() {
     assert!(!result.verifications[2].passed);
     assert!(result.answer.contains("Verification failed"));
     assert!(result.answer.contains("missing.txt"));
+}
+
+#[tokio::test]
+async fn proof_creates_two_real_files_and_runs_their_test_script() {
+    let root = tempfile::tempdir().expect("workspace");
+    let provider = ScriptedProvider::new([
+        completion(
+            "",
+            vec![call(
+                "write",
+                serde_json::json!({"path":"first.txt","content":"alpha"}),
+            )],
+        ),
+        completion(
+            "",
+            vec![call(
+                "write",
+                serde_json::json!({"path":"second.txt","content":"beta"}),
+            )],
+        ),
+        completion(
+            "",
+            vec![call(
+                "write",
+                serde_json::json!({
+                    "path":"test-files.sh",
+                    "content":"#!/bin/sh\nset -eu\ntest \"$(cat first.txt)\" = alpha\ntest \"$(cat second.txt)\" = beta\nprintf '2 files verified\\n'\n"
+                }),
+            )],
+        ),
+        completion(
+            "",
+            vec![call(
+                "shell",
+                serde_json::json!({"command":"sh test-files.sh"}),
+            )],
+        ),
+        completion(
+            "Created both files and ran their checks successfully.",
+            vec![],
+        ),
+    ]);
+    let agent = Agent::new(
+        Arc::new(provider),
+        root.path(),
+        AgentConfig {
+            model: "test-model".to_owned(),
+            max_steps: 6,
+            repeated_failure_limit: 2,
+            max_context_tokens: 10_000,
+        },
+    )
+    .expect("agent");
+
+    let result = agent
+        .run("Create two files and run their tests.")
+        .await
+        .expect("proof workflow");
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("first.txt")).expect("first file"),
+        "alpha"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("second.txt")).expect("second file"),
+        "beta"
+    );
+    assert!(root.path().join("test-files.sh").is_file());
+    assert!(result.answer.contains("successfully"));
+    assert_eq!(result.steps, 5);
+    assert_eq!(result.tool_calls, 4);
 }
 
 #[test]

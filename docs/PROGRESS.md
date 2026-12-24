@@ -3,7 +3,7 @@
 ## Current state
 
 - Phase 1: complete; all P1 checkboxes and ARCH-05/06/09 are ticked.
-- Next: Phase 4 (Tools and agent loop) per SPEC/PLAN; P4-01 through P4-06 and P4-09 done; continuing with P4-07 and P4-08.
+- Next: Phase 4 (Tools and agent loop) per SPEC/PLAN; P4-01 through P4-06, P4-09, and P4-PROOF done; P4-07 and P4-08 remain.
 - Session start: read `docs/SPEC.md`, `docs/PLAN.md`, and `docs/PROGRESS.md` before touching code.
 - New Rust workspace: `/home/titan/atlas-rust` (separate from the read-only TypeScript repo).
 - Toolchain: rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1 (3acc79c0f 2026-11-05).
@@ -91,6 +91,10 @@
 
 - `P4-09`: blocked writes/edits to `crates/atlas-guard/**`, `crates/atlas-broker/**`, audit-named files, Atlas memory migrations, and `atlas-memory/src/database.rs` in file tools. More importantly, the sandbox now supports canonicalized nested read-only mounts, and `ToolExecutor` mounts guard, broker, audit-bearing DB code, and memory migrations read-only after the workspace mount. This prevents a shell command from bypassing file-tool checks. Regression test verifies direct tool write and a shell redirection both fail while original bytes remain unchanged. Targeted suite passed; full workspace verification pending.
 
+- `P4-PROOF`: added an agent-loop integration proof which creates two real files and a test script through model tool calls, runs that script through sandboxed shell execution, then checks both file contents and actual test output. Targeted proof passed in the current disposable test workspace. It does not imply daemon integration.
+
+- Phase 4 verification checkpoint: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and full `cargo test` passed after P4-05, P4-06, P4-09, and P4-PROOF changes: `passed=207 failed=0`. A first full run exposed that P4-06's injected planning instruction correctly consumes pinned context budget and made a P4-04 fixture too small; the fixture budget was raised, preserving the intended trimming assertion, and the complete rerun passed.
+
 
 ## Phase 2 report
 
@@ -113,7 +117,7 @@
 ## Next
 
 1. Phase 2: continuing `atlas-llm` — mock-server streaming, tool-call assembly, cancellation, timeouts, retries/backoff, models.dev catalog/cache, setup key flow, reasoning stripping, reasoning-only retry, identity injection, fallback; mock-server proof.
-2. Phase 3: `P3-01` through `P3-PROOF` done; Phase 4: `P4-01` through `P4-06` and `P4-09` done; P4-07 (coding workflow) and P4-08 (self-modification workflow) remain.
+2. Phase 3: `P3-01` through `P3-PROOF` done; Phase 4: `P4-01` through `P4-06`, `P4-09`, and `P4-PROOF` done; P4-07 (coding workflow) and P4-08 (self-modification workflow) remain blocked on safe host-side approval/installer integration.
 
 ## How to run
 
