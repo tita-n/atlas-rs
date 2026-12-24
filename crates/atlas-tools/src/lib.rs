@@ -1,0 +1,355 @@
+//! Phase 4 user-facing tools.
+//!
+//! Shell requests are always routed through `atlas-sandbox`. Filesystem tools
+//! are restricted to the configured workspace; P4-02 adds the shared output
+//! and runtime caps around this surface.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+
+use atlas_sandbox::{ReadOnlyCommand, SandboxCommand, SandboxSpec, SandboxStart};
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolRequest {
+    Shell {
+        command: String,
+    },
+    Read {
+        path: PathBuf,
+    },
+    Write {
+        path: PathBuf,
+        content: String,
+    },
+    Edit {
+        path: PathBuf,
+        old: String,
+        new: String,
+    },
+    Search {
+        path: PathBuf,
+        query: String,
+    },
+    SystemInfo,
+}
+
+impl ToolRequest {
+    pub const fn names() -> &'static [&'static str] {
+        &["shell", "read", "write", "edit", "search", "system_info"]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutput {
+    pub text: String,
+    /// True when execution passed through verified sandbox containment.
+    pub contained: bool,
+}
+
+#[derive(Debug, Error)]
+pub enum ToolError {
+    #[error("workspace path is invalid: {0}")]
+    InvalidWorkspace(PathBuf),
+    #[error("tool path must be within the workspace: {0}")]
+    PathOutsideWorkspace(PathBuf),
+    #[error("tool path cannot be resolved: {0}")]
+    PathUnresolvable(PathBuf),
+    #[error("edit text must not be empty")]
+    EmptyEditMatch,
+    #[error("edit requires exactly one match; found {matches}")]
+    EditMatchCount { matches: usize },
+    #[error("search query must not be empty")]
+    EmptySearchQuery,
+    #[error("shell failed (exit {status:?}): {stderr}")]
+    ShellFailed { status: Option<i32>, stderr: String },
+    #[error("sandbox execution failed: {0}")]
+    Sandbox(#[from] atlas_sandbox::SandboxError),
+    #[error("filesystem operation failed for {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+pub struct ToolExecutor {
+    workspace: PathBuf,
+    sandbox: SandboxStart,
+}
+
+impl ToolExecutor {
+    pub fn new(workspace: impl AsRef<Path>) -> Result<Self, ToolError> {
+        let workspace = workspace
+            .as_ref()
+            .canonicalize()
+            .map_err(|_| ToolError::InvalidWorkspace(workspace.as_ref().to_path_buf()))?;
+        if !workspace.is_dir() {
+            return Err(ToolError::InvalidWorkspace(workspace));
+        }
+        let sandbox = SandboxStart::start(
+            SandboxSpec::new(&workspace)
+                .map_err(|_| ToolError::InvalidWorkspace(workspace.clone()))?,
+        );
+        Ok(Self { workspace, sandbox })
+    }
+
+    pub fn contained(&self) -> bool {
+        self.sandbox.is_contained()
+    }
+
+    pub fn execute(&self, request: ToolRequest) -> Result<ToolOutput, ToolError> {
+        match request {
+            ToolRequest::Shell { command } => self.shell(&command),
+            ToolRequest::Read { path } => self.read(&path),
+            ToolRequest::Write { path, content } => self.write(&path, &content),
+            ToolRequest::Edit { path, old, new } => self.edit(&path, &old, &new),
+            ToolRequest::Search { path, query } => self.search(&path, &query),
+            ToolRequest::SystemInfo => self.system_info(),
+        }
+    }
+
+    fn shell(&self, command: &str) -> Result<ToolOutput, ToolError> {
+        let request = SandboxCommand::Arbitrary {
+            program: "/bin/sh",
+            args: &["-c", command],
+        };
+        let output = self.sandbox.execute(&request)?;
+        output_to_tool(output, self.sandbox.is_contained())
+    }
+
+    fn read(&self, path: &Path) -> Result<ToolOutput, ToolError> {
+        let path = self.resolve_path(path)?;
+        let text = fs::read_to_string(&path).map_err(|source| ToolError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(ToolOutput {
+            text,
+            contained: false,
+        })
+    }
+
+    fn write(&self, path: &Path, content: &str) -> Result<ToolOutput, ToolError> {
+        let path = self.resolve_path(path)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|source| ToolError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        fs::write(&path, content).map_err(|source| ToolError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(ToolOutput {
+            text: format!(
+                "wrote {} bytes to {}",
+                content.len(),
+                display_relative(&self.workspace, &path)
+            ),
+            contained: false,
+        })
+    }
+
+    fn edit(&self, path: &Path, old: &str, new: &str) -> Result<ToolOutput, ToolError> {
+        if old.is_empty() {
+            return Err(ToolError::EmptyEditMatch);
+        }
+        let path = self.resolve_path(path)?;
+        let original = fs::read_to_string(&path).map_err(|source| ToolError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let matches = original.match_indices(old).count();
+        if matches != 1 {
+            return Err(ToolError::EditMatchCount { matches });
+        }
+        let edited = original.replacen(old, new, 1);
+        fs::write(&path, edited).map_err(|source| ToolError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(ToolOutput {
+            text: format!("edited {}", display_relative(&self.workspace, &path)),
+            contained: false,
+        })
+    }
+
+    fn search(&self, path: &Path, query: &str) -> Result<ToolOutput, ToolError> {
+        if query.is_empty() {
+            return Err(ToolError::EmptySearchQuery);
+        }
+        let path = self.resolve_path(path)?;
+        let mut files = Vec::new();
+        collect_files(&path, &mut files)?;
+        files.sort();
+        let mut matches = Vec::new();
+        for file in files {
+            let contents = match fs::read_to_string(&file) {
+                Ok(contents) => contents,
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => continue,
+                Err(source) => {
+                    return Err(ToolError::Io { path: file, source });
+                }
+            };
+            for (index, line) in contents.lines().enumerate() {
+                if line.contains(query) {
+                    matches.push(format!(
+                        "{}:{}:{line}",
+                        display_relative(&self.workspace, &file),
+                        index + 1
+                    ));
+                }
+            }
+        }
+        Ok(ToolOutput {
+            text: matches.join("\n"),
+            contained: false,
+        })
+    }
+
+    fn system_info(&self) -> Result<ToolOutput, ToolError> {
+        let os = fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|contents| {
+                contents
+                    .lines()
+                    .find_map(|line| line.strip_prefix("PRETTY_NAME="))
+                    .map(|value| value.trim_matches('"').to_owned())
+            })
+            .unwrap_or_else(|| std::env::consts::OS.to_owned());
+        let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+        let cpu = cpuinfo
+            .lines()
+            .find_map(|line| line.strip_prefix("model name"))
+            .and_then(|line| {
+                line.split_once(':')
+                    .map(|(_, value)| value.trim().to_owned())
+            })
+            .unwrap_or_else(|| std::env::consts::ARCH.to_owned());
+        let memory = fs::read_to_string("/proc/meminfo")
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.starts_with("MemTotal:") || line.starts_with("MemAvailable:"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let disk = self
+            .sandbox
+            .execute(&SandboxCommand::ReadOnly(ReadOnlyCommand::DiskFree))?;
+        let disk = output_to_tool(disk, self.sandbox.is_contained())?.text;
+        Ok(ToolOutput {
+            text: format!("OS: {os}\nCPU: {cpu}\nMemory:\n{memory}\nDisk:\n{disk}"),
+            contained: self.sandbox.is_contained(),
+        })
+    }
+
+    fn resolve_path(&self, path: &Path) -> Result<PathBuf, ToolError> {
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.workspace.join(path)
+        };
+        let mut cursor = candidate.clone();
+        let mut suffix = Vec::new();
+        loop {
+            match fs::symlink_metadata(&cursor) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    let canonical = cursor
+                        .canonicalize()
+                        .map_err(|_| ToolError::PathUnresolvable(candidate.clone()))?;
+                    if !canonical.starts_with(&self.workspace) {
+                        return Err(ToolError::PathOutsideWorkspace(candidate));
+                    }
+                    let resolved = suffix
+                        .iter()
+                        .rev()
+                        .fold(canonical, |base, component: &std::ffi::OsString| {
+                            base.join(component)
+                        });
+                    return self.check_resolved(candidate, resolved);
+                }
+                Ok(_) => {
+                    let canonical = cursor
+                        .canonicalize()
+                        .map_err(|_| ToolError::PathUnresolvable(candidate.clone()))?;
+                    let resolved = suffix
+                        .iter()
+                        .rev()
+                        .fold(canonical, |base, component: &std::ffi::OsString| {
+                            base.join(component)
+                        });
+                    return self.check_resolved(candidate, resolved);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let name = cursor
+                        .file_name()
+                        .ok_or_else(|| ToolError::PathUnresolvable(candidate.clone()))?;
+                    suffix.push(name.to_owned());
+                    cursor = cursor
+                        .parent()
+                        .ok_or_else(|| ToolError::PathUnresolvable(candidate.clone()))?
+                        .to_path_buf();
+                }
+                Err(_) => return Err(ToolError::PathUnresolvable(candidate)),
+            }
+        }
+    }
+
+    fn check_resolved(&self, original: PathBuf, resolved: PathBuf) -> Result<PathBuf, ToolError> {
+        if resolved.starts_with(&self.workspace) {
+            Ok(resolved)
+        } else {
+            Err(ToolError::PathOutsideWorkspace(original))
+        }
+    }
+}
+
+fn output_to_tool(output: Output, contained: bool) -> Result<ToolOutput, ToolError> {
+    if !output.status.success() {
+        return Err(ToolError::ShellFailed {
+            status: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+    Ok(ToolOutput {
+        text: String::from_utf8_lossy(&output.stdout).into_owned(),
+        contained,
+    })
+}
+
+fn collect_files(path: &Path, files: &mut Vec<PathBuf>) -> Result<(), ToolError> {
+    let metadata = fs::symlink_metadata(path).map_err(|source| ToolError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    if metadata.is_file() {
+        files.push(path.to_path_buf());
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        let entries = fs::read_dir(path).map_err(|source| ToolError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|source| ToolError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            collect_files(&entry.path(), files)?;
+        }
+    }
+    Ok(())
+}
+
+fn display_relative(workspace: &Path, path: &Path) -> String {
+    path.strip_prefix(workspace)
+        .unwrap_or(path)
+        .display()
+        .to_string()
+}

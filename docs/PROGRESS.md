@@ -3,7 +3,7 @@
 ## Current state
 
 - Phase 1: complete; all P1 checkboxes and ARCH-05/06/09 are ticked.
-- Next: Phase 3 (Guard and containment) per SPEC/PLAN; P3-01 through `P3-15` done, continuing with P3-PROOF.
+- Next: Phase 4 (Tools and agent loop) per SPEC/PLAN; P4-01 done, continuing with P4-02.
 - Session start: read `docs/SPEC.md`, `docs/PLAN.md`, and `docs/PROGRESS.md` before touching code.
 - New Rust workspace: `/home/titan/atlas-rust` (separate from the read-only TypeScript repo).
 - Toolchain: rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1 (3acc79c0f 2026-11-05).
@@ -77,6 +77,8 @@
 
 - `P3-PROOF`: executed real containment/injection proof suites inside a disposable rootless Podman Fedora 45 container (`localhost/atlas-proof:fedora`); repository bind-mounted read-only at its original path, test fixtures constrained by their HOME/repository guards to container `/tmp`, and container removed with `podman run --rm`. Since nested bubblewrap needs namespace/mount privileges, Podman ran rootless with `--privileged`; the host remains unprivileged and repository mount read-only. The first unprivileged nested-container attempt failed closed (2 contained tests could not verify, 1 refusal test passed), then the test matrix was rerun under the container's required nested namespace privileges and passed. Executed latest built integration binaries: `no_command_text_matching` 3/3 (hostile `cd /; rm -rf` and base64 payload contained, outside canary bytes and SHA-256 unchanged); `isolation_start` 7/7 (inside verification, fail-closed, repeated starts, network policy); `seccomp_landlock` 6/6 (`/proc`/Landlock writes, restricted sockets, ptrace and helper boundary); `bubblewrap` 8/8 (fixed flags/mounts, symlink/path validation, no host sockets, clean env, fake `bwrap` earlier on PATH ignored); `outside_content` 4/4 (injection stays JSON data, canary SHA-256 unchanged); `hard_floor` 4/4 (symlink/dot-segment wipe target checks); `audit` 4/4 (append-only route/outcome, dry-run, workspace-local DB rejection). Total targeted disposable-container proof: 36 test cases passed, 0 failed (nested fake-bwrap child test also passed). Full workspace checks on host passed: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` -> `passed=192 failed=0`. Remaining proof limitation: this was a disposable Fedora container, not a full VM, and the daemon/action orchestrator is not yet implemented; the code-level P3 evidence is complete but a future end-to-end flow still requires orchestration wiring.
 
+- `P4-01`: added workspace crate `atlas-tools` with typed `ToolRequest::{Shell, Read, Write, Edit, Search, SystemInfo}`, stable tool names, `ToolOutput`, and `ToolExecutor`. Shell requests execute only via `SandboxStart` and typed `SandboxCommand::Arbitrary`, so refusing containment cannot fall back to host shell execution; system-info disk details use the sandbox's fixed `ReadOnlyCommand::DiskFree`. Read/write/edit/search operate on workspace paths; path resolution canonicalizes existing prefixes, resolves symlinks, and rejects escapes (path boundaries are in place ahead of the P4-02 hardening pass). Edit replaces only one exact occurrence and fails without writing on zero/multiple matches. Search recursively walks regular files, skips symlinks and non-UTF-8 files, and reports `relative-path:line:text`. System info reports OS, CPU, memory, and disk. `crates/atlas-tools/tests/tools.rs` (3 passed) covers all six tools, real contained shell output, file writes/reads/search/edit, exact-match failures with unchanged contents, and workspace escape refusal. Full workspace checks passed: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` -> `passed=195 failed=0`. P4-02 remains responsible for explicit output-size/runtime caps and additional path-resolution regression coverage.
+
 
 ## Phase 2 report
 
@@ -99,7 +101,7 @@
 ## Next
 
 1. Phase 2: continuing `atlas-llm` — mock-server streaming, tool-call assembly, cancellation, timeouts, retries/backoff, models.dev catalog/cache, setup key flow, reasoning stripping, reasoning-only retry, identity injection, fallback; mock-server proof.
-2. Phase 3: `P3-01` through Phase 3 `P3-PROOF` passed in disposable Podman Fedora container; continue with Phase 4 `P4-01` (tools).
+2. Phase 3: `P3-01` through `P3-PROOF` done; Phase 4: `P4-01` done, continuing with `P4-02` (path checks and output/runtime caps).
 
 ## How to run
 

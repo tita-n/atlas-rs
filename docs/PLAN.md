@@ -86,7 +86,7 @@ until that check is actually performed.
 
 ## Phase 4: Tools and agent loop
 
-- [ ] `P4-01` Tools: shell, read, write, edit (exact match; fail on zero or many matches), search, and system info (OS, CPU, memory, disk).
+- [x] `P4-01` Tools: shell, read, write, edit (exact match; fail on zero or many matches), search, and system info (OS, CPU, memory, disk).
 - [ ] `P4-02` Path checks resolve symlinks and `..`; output size and run time are capped.
 - [ ] `P4-03` Agent loop gathers context, calls model, executes tools, and repeats; caps steps and detects repeating failing calls.
 - [ ] `P4-04` Trim or summarise history to fit context size without losing user instructions.
