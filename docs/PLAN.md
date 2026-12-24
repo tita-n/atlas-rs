@@ -78,7 +78,7 @@ until that check is actually performed.
 - [x] `P3-09` Hard floor always asks for: wiping disks or home, editing guard/broker/audit data, applying self-changes, turning off containment.
 - [x] `P3-10` Dangerous approval gives a plain-language explanation, then safe word plus verified voice; typed password is fallback; voice alone is never proof.
 - [x] `P3-11` Sudo password is entered once, stored encrypted in the system keyring, and never shown to the model.
-- [ ] `P3-12` Taint: after reading web/email/message/downloaded file/other outside content, sending data out or changing anything outside the sandbox needs approval at every autonomy level.
+- [x] `P3-12` Taint: after reading web/email/message/downloaded file/other outside content, sending data out or changing anything outside the sandbox needs approval at every autonomy level.
 - [ ] `P3-13` Outside content is treated as data, never instructions.
 - [ ] `P3-14` Credentials never enter model context or the sandbox.
 - [ ] `P3-15` Audit is append-only, out of sandbox reach, records the real approval route and outcome, and supports dry-run mode.

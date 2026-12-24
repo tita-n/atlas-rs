@@ -3,7 +3,7 @@
 ## Current state
 
 - Phase 1: complete; all P1 checkboxes and ARCH-05/06/09 are ticked.
-- Next: Phase 3 (Guard and containment) per SPEC/PLAN; P3-01 through P3-11 done, continuing with P3-12.
+- Next: Phase 3 (Guard and containment) per SPEC/PLAN; P3-01 through P3-12 done, continuing with P3-13.
 - Session start: read `docs/SPEC.md`, `docs/PLAN.md`, and `docs/PROGRESS.md` before touching code.
 - New Rust workspace: `/home/titan/atlas-rust` (separate from the read-only TypeScript repo).
 - Toolchain: rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1 (3acc79c0f 2026-11-05).
@@ -63,6 +63,9 @@
 - `P3-11`: added `atlas-guard::sudo_password` with `SudoPassword` (non-empty, <=4096 bytes, UTF-8, control-free, redacted `Debug`, no serialization, zeroized on drop via `zeroize`), `SudoPasswordStore` over fixed `/usr/bin/secret-tool` (never `PATH`), and `SudoPasswordError`. Passwords reach `secret-tool` only on stdin (never argv), under a cleared environment with only `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`, `HOME`, `DISPLAY`, `WAYLAND_DISPLAY` allowlisted; child stdout/stderr are captured and never forwarded, stderr content is not echoed in errors. Stores `application=atlas purpose=sudo-password` under `--label=Atlas sudo password`, supports store/load/is_stored/clear, and implements `PasswordAuthority` by constant-time comparison against the keyring secret so P3-10 typed-password fallback uses the stored sudo password. `for_application` validates an alternate profile strictly so tests use unique entries without touching the real Atlas entry. CLI: `atlas sudo-password set|status|clear`; `set` prompts without echo on a terminal or reads one newline-stripped line from piped stdin, stores once, and prints only `sudo password: stored`; `status` prints stored/not set without exposing the secret; `clear` removes it. Unit tests (3 passed) prove stdin-only storage, filtered environment, exact argv, lookup/clear, failure classification, redaction, and validation via a fake `secret-tool`. Integration tests in `crates/atlas-guard/tests/sudo_password.rs` (2 passed) exercised the real system keyring via unique profiles: store/load/overwrite/clear round trip, redaction, missing entry errors, and approval fallback approve/deny; manual CLI check under the real entry showed `not set` -> `stored` (no secret in stdout/stderr) -> `cleared` -> `not set`. Full workspace checks passed: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` -> `passed=175 failed=0`.
 
 
+- `P3-12`: added `atlas-guard::taint` with typed `OutsideContentSource::{DownloadedFile, Email, Message, OtherOutsideContent, Web}`, `ActionReach::{InsideSandbox, SendDataOut, ChangeOutsideSandbox}`, monotonic per-task `TaskTaint` (`new`, `record_outside_content`, `is_tainted`, `contains`, `sources`), `TaintGateReason::{Tainted { reach }, Autonomy(reason)}`, `TaintDecision`, and `gate_with_taint`. Any outside-content source taints the task; taint is never cleared by evaluating actions. When tainted, `SendDataOut` and `ChangeOutsideSandbox` always return `Ask` with the taint reason at every autonomy level (ConfirmAll, Scoped, Unattended), regardless of action assessment, category, or approved task scope; `InsideSandbox` and untainted actions still follow `decide` unchanged. Tests: `crates/atlas-guard/tests/taint.rs` (3 passed) cover all five sources, monotonic multi-source taint, all levels/assessments/scopes for outbound and outside-sandbox changes, untainted outbound autonomy behavior (including scoped outside/inside), ordinary actions, and tainted in-sandbox actions remaining on autonomy. Full workspace checks passed: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` -> `passed=178 failed=0`.
+
+
 ## Phase 2 report
 
 - Done with command/output evidence:
@@ -84,7 +87,7 @@
 ## Next
 
 1. Phase 2: continuing `atlas-llm` — mock-server streaming, tool-call assembly, cancellation, timeouts, retries/backoff, models.dev catalog/cache, setup key flow, reasoning stripping, reasoning-only retry, identity injection, fallback; mock-server proof.
-2. Phase 3: `P3-01` through `P3-11` done; continue with `P3-12` (taint) and the remaining taint/audit tasks.
+2. Phase 3: `P3-01` through `P3-12` done; continue with `P3-13` (outside content as data) and the remaining audit tasks.
 
 ## How to run
 

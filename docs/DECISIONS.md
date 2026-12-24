@@ -594,3 +594,26 @@ Manual CLI check against the real entry produced `not set` -> `stored` with no
 secret in stdout/stderr -> `cleared` -> `not set`. Full workspace checks:
 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` ->
 `passed=175 failed=0`.
+
+## D036 — Monotonic per-task taint gate over typed reaches and sources
+
+`atlas-guard::taint` models outside content with a closed enum
+`OutsideContentSource::{DownloadedFile, Email, Message, OtherOutsideContent,
+Web}` and action reach with `ActionReach::{InsideSandbox, SendDataOut,
+ChangeOutsideSandbox}`. `TaskTaint` is per-task and monotonic: it starts
+untainted, `record_outside_content` inserts the source into a `BTreeSet`, and
+no operation clears taint. Evaluating actions does not mutate taint.
+
+`gate_with_taint` runs taint before autonomy. When `taint.is_tainted()` and
+`reach.requires_approval_when_tainted()` (true for `SendDataOut` and
+`ChangeOutsideSandbox`), it returns `Ask` with `TaintGateReason::Tainted
+{ reach }` at every autonomy level, regardless of whether the action was
+assessed ordinary, its category, or whether a task scope contains it. Untainted
+actions and `InsideSandbox` actions delegate to autonomy `decide` and report
+`TaintGateReason::Autonomy(reason)`. Tests in
+`crates/atlas-guard/tests/taint.rs` (3 passed) cover all sources, monotonic
+combination, every level/assessment/scope combination for outbound and
+outside-sandbox actions, untainted autonomy behavior, and tainted in-sandbox
+actions staying under autonomy. Full workspace checks: `cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings`, `cargo test` ->
+`passed=178 failed=0`.
