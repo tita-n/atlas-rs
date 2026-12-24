@@ -3,7 +3,7 @@
 ## Current state
 
 - Phase 1: complete; all P1 checkboxes and ARCH-05/06/09 are ticked.
-- Next: Phase 3 (Guard and containment) per SPEC/PLAN; P3-01 through `P3-14` done, continuing with P3-15.
+- Next: Phase 3 (Guard and containment) per SPEC/PLAN; P3-01 through `P3-15` done, continuing with P3-PROOF.
 - Session start: read `docs/SPEC.md`, `docs/PLAN.md`, and `docs/PROGRESS.md` before touching code.
 - New Rust workspace: `/home/titan/atlas-rust` (separate from the read-only TypeScript repo).
 - Toolchain: rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1 (3acc79c0f 2026-11-05).
@@ -72,6 +72,9 @@
 - `P3-14`: hardened the credential boundary across configuration, model providers, and sandbox verification. `ProviderConfig`, `OpenAiProvider`, and `AnthropicProvider` now use custom `Debug` implementations that redact API keys as `[REDACTED]`; secrets remain serializable only where needed for private local provider configuration. OpenAI/Anthropic API keys are attached only to outbound HTTP authentication headers (`Authorization: Bearer` / `x-api-key`), not the model request JSON; new unit tests assert provider `Debug` and request-body serialization do not contain credential canaries. The sandbox's bubblewrap launch already uses `--clearenv` and a fixed environment allowlist; extended every-start in-sandbox isolation probing to forbid `ATLAS_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN`, and `GENERIC_SECRET` in addition to the existing host secret, D-Bus, SSH-agent, and loader variables, and explicitly inject canary values into the host-side probe launch. `cargo test -p atlas-sandbox --test isolation_start` passed (7 tests), proving real in-sandbox verification still succeeds with those host variables present. Regression tests: provider config redaction/persistence (1), provider debug/body separation (2); full workspace checks passed: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` -> `passed=184 failed=0`. Scope note: provider credentials necessarily reach the configured remote provider as HTTP authentication; they are not placed in model messages/request bodies, and no credential-bearing environment variables or keyring/D-Bus access are exposed to the sandbox.
 
 
+- `P3-15`: added typed append-only audit recording in `atlas-memory` (`AuditEvent`, `AuditMode::{Record, DryRun}`, `AuditRow`, `Database::{append_audit, audit_events}`) and `atlas-guard::audit::{AuditStore, AuditRunMode}`. `AuditStore::open(database_path, workspace)` resolves both paths and refuses an audit DB located inside the sandbox workspace before creating it; the intended XDG data DB remains on the host while bubblewrap mounts only the workspace. `record_dangerous_approval` accepts the actual `DangerousApprovalDecision`, derives the route from `decision.route()` and outcome from the decision (`approved` or `denied:<stable reason>`), and appends actor `atlas-guard` plus event/action/route/outcome JSON to the existing SQLite `audit` table. Existing DB triggers reject UPDATE and DELETE. DryRun validates/builds the event but performs no insert and returns `false`; Record appends and returns `true`. Tests: `atlas-memory/tests/database.rs` (5 passed) verifies typed route/outcome payloads, dry-run no-write, schema append-only behavior; `atlas-guard/tests/audit.rs` (4 passed) verifies real decision route/outcome mapping, approval and denial rows, update/delete rejection, dry-run, and refusal to place the audit DB inside the sandbox workspace. Full workspace checks passed: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` -> `passed=189 failed=0`. Integration boundary: daemon/action orchestration is not implemented yet; the guard now exposes the audited decision sink that execution wiring must call before acting, and P3-PROOF remains the end-to-end disposable-VM gate.
+
+
 ## Phase 2 report
 
 - Done with command/output evidence:
@@ -93,7 +96,7 @@
 ## Next
 
 1. Phase 2: continuing `atlas-llm` — mock-server streaming, tool-call assembly, cancellation, timeouts, retries/backoff, models.dev catalog/cache, setup key flow, reasoning stripping, reasoning-only retry, identity injection, fallback; mock-server proof.
-2. Phase 3: `P3-01` through `P3-14` done; continue with `P3-15` (append-only audit, approval route/outcome, dry-run).
+2. Phase 3: `P3-01` through `P3-15` done; continue with `P3-PROOF` (disposable-VM destructive, escape, environment-leak, and injection proofs).
 
 ## How to run
 

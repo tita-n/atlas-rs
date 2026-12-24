@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 atlas-core = { path = "../atlas-core" }
 rusqlite.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

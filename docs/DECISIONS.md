@@ -665,3 +665,33 @@ separation (2), and `cargo test -p atlas-sandbox --test isolation_start` (7
 passed, real in-sandbox verification). Full workspace checks:
 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` ->
 `passed=184 failed=0`.
+
+## D039 — Typed approval audit, protected host path, and explicit dry-run
+
+`atlas-memory` exposes `AuditEvent::approval`, `AuditMode::{Record, DryRun}`,
+`Database::append_audit`, and `Database::audit_events` over the existing SQLite
+audit table. Event fields must be non-empty and control-free. Approval payloads
+record the action description, the exact route identifier, and outcome. Writes
+use the existing `audit_no_update` / `audit_no_delete` triggers, preserving
+append-only semantics. Dry-run constructs/validates the same event but performs
+no insert and returns `false`; record mode appends and returns `true`.
+
+`atlas-guard::audit::AuditStore::open(database_path, workspace)` canonicalizes
+the workspace and DB parent, refuses a DB path inside the workspace before
+creating it, then opens it through `Database::open` (private DB permissions).
+This keeps the intended XDG data DB outside the workspace-only bubblewrap mount
+set. `record_dangerous_approval` receives a completed
+`DangerousApprovalDecision`, derives route from `decision.route()` and outcome
+from the actual approved/denied variant plus stable denial-reason identifier,
+then appends it as actor `atlas-guard`; the caller cannot provide an
+independent route string that disagrees with the decision.
+
+Tests: `atlas-memory/tests/database.rs` (5 passed) checks route/outcome
+payloads, dry-run no-write, and append-only constraints;
+`atlas-guard/tests/audit.rs` (4 passed) checks actual decision-derived route and
+outcome, update/delete rejection, dry-run, and refusing a workspace-local DB.
+Full workspace checks: `cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings`, `cargo test` ->
+`passed=189 failed=0`. The daemon/action orchestrator does not yet exist, so its
+call site remains future integration work; P3-PROOF is still required for the
+end-to-end disposable-VM containment and audit reachability proof.

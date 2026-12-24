@@ -1,5 +1,6 @@
 //! Policy, autonomy, taint, and audit for Atlas.
 
+pub mod audit;
 pub mod autonomy;
 pub mod autonomy_store;
 pub mod dangerous_approval;

@@ -62,6 +62,39 @@ impl Database {
         Ok(version)
     }
 
+    /// Appends a typed audit event. Dry-run returns `false` and performs no
+    /// database write; recorded events are protected by schema triggers.
+    pub fn append_audit(&self, event: &AuditEvent, mode: AuditMode) -> Result<bool, MemoryError> {
+        if mode == AuditMode::DryRun {
+            return Ok(false);
+        }
+        let payload =
+            serde_json::to_string(&event.payload).map_err(|_| MemoryError::InvalidAuditEvent)?;
+        self.conn.execute(
+            "INSERT INTO audit (event_type, actor, payload) VALUES (?1, 'atlas-guard', ?2)",
+            params![event.event_type, payload],
+        )?;
+        Ok(true)
+    }
+
+    /// Reads audit rows in insertion order for display and verification.
+    pub fn audit_events(&self) -> Result<Vec<AuditRow>, MemoryError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, event_type, actor, payload, created_at FROM audit ORDER BY id ASC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(AuditRow {
+                id: row.get(0)?,
+                event_type: row.get(1)?,
+                actor: row.get(2)?,
+                payload: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(MemoryError::from)
+    }
+
     /// Creates an active grant if one does not already exist and returns the
     /// active grant for `(scope, action)`. The partial unique index on active
     /// grants makes this safe against duplicate active records.
@@ -225,6 +258,52 @@ impl Database {
     }
 }
 
+/// Whether an audit event is persisted or merely evaluated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditMode {
+    Record,
+    DryRun,
+}
+
+/// Validated approval event with the actual route and outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEvent {
+    event_type: String,
+    payload: serde_json::Value,
+}
+
+impl AuditEvent {
+    pub fn approval(
+        event_type: &str,
+        action: &str,
+        approval_route: &str,
+        outcome: &str,
+    ) -> Result<Self, MemoryError> {
+        for value in [event_type, action, approval_route, outcome] {
+            if value.trim().is_empty() || value.chars().any(char::is_control) {
+                return Err(MemoryError::InvalidAuditEvent);
+            }
+        }
+        Ok(Self {
+            event_type: event_type.to_owned(),
+            payload: serde_json::json!({
+                "action": action,
+                "approval_route": approval_route,
+                "outcome": outcome,
+            }),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditRow {
+    pub id: i64,
+    pub event_type: String,
+    pub actor: String,
+    pub payload: String,
+    pub created_at: i64,
+}
+
 fn grant_from_row(row: &Row<'_>) -> rusqlite::Result<GrantRow> {
     Ok(GrantRow {
         id: row.get(0)?,
@@ -321,6 +400,8 @@ pub enum MemoryError {
     },
     #[error("approval row {id} disappeared after insert")]
     MissingApproval { id: i64 },
+    #[error("audit event fields must be non-empty and contain no control characters")]
+    InvalidAuditEvent,
 }
 
 #[cfg(test)]

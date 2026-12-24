@@ -162,3 +162,55 @@ fn schema_enforces_constraints_and_append_only_audit() {
         .expect("audit count");
     assert_eq!(audit_count, 1);
 }
+
+#[test]
+fn typed_audit_records_real_approval_route_outcome_and_supports_dry_run() {
+    use atlas_memory::{AuditEvent, AuditMode};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("atlas.db");
+    let db = Database::open(&path).expect("database");
+
+    let event = AuditEvent::approval(
+        "dangerous_action",
+        "run privileged package install",
+        "typed_password_fallback",
+        "approved",
+    )
+    .expect("valid approval event");
+    assert!(db
+        .append_audit(&event, AuditMode::Record)
+        .expect("append audit event"));
+    assert!(!db
+        .append_audit(&event, AuditMode::DryRun)
+        .expect("dry-run audit event"));
+
+    let rows = db.audit_events().expect("audit rows");
+    assert_eq!(rows.len(), 1, "dry-run must not mutate the audit log");
+    assert_eq!(rows[0].event_type, "dangerous_action");
+    assert_eq!(rows[0].actor, "atlas-guard");
+    let payload: serde_json::Value =
+        serde_json::from_str(&rows[0].payload).expect("audit payload JSON");
+    assert_eq!(payload["action"], "run privileged package install");
+    assert_eq!(payload["approval_route"], "typed_password_fallback");
+    assert_eq!(payload["outcome"], "approved");
+
+    let voice_denial = AuditEvent::approval(
+        "dangerous_action",
+        "wipe target disk",
+        "safe_word_with_verified_voice",
+        "denied:voice_not_verified",
+    )
+    .expect("denial event");
+    db.append_audit(&voice_denial, AuditMode::Record)
+        .expect("append denial");
+    let rows = db.audit_events().expect("audit rows");
+    assert_eq!(rows.len(), 2);
+    let payload: serde_json::Value = serde_json::from_str(&rows[1].payload).expect("denial JSON");
+    assert_eq!(payload["approval_route"], "safe_word_with_verified_voice");
+    assert_eq!(payload["outcome"], "denied:voice_not_verified");
+
+    let raw = Connection::open(&path).expect("raw audit connection");
+    let update = raw.execute("UPDATE audit SET payload = '{}' WHERE id = 1", []);
+    assert!(update.is_err(), "recorded audit rows remain append-only");
+}
