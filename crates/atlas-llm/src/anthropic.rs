@@ -1,5 +1,6 @@
 //! Anthropic-compatible messages provider.
 
+use std::fmt;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -28,12 +29,49 @@ pub const ANTHROPIC_DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AnthropicProvider {
     client: reqwest::Client,
     base_url: String,
     api_key: String,
     request_timeout: Duration,
+}
+
+impl fmt::Debug for AnthropicProvider {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AnthropicProvider")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[REDACTED]")
+            .field("request_timeout", &self.request_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod credential_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn provider_debug_redacts_credential_and_request_body_excludes_it() {
+        let secret = "atlas-anthropic-canary-secret-789";
+        let provider = AnthropicProvider::with_default_url(secret).expect("provider");
+        let debug = format!("{provider:?}");
+        assert!(
+            !debug.contains(secret),
+            "provider Debug leaked key: {debug}"
+        );
+
+        let body = AnthropicProvider::request_body(
+            &CompletionRequest::text("model", Role::User, "hello"),
+            false,
+        );
+        let encoded = body.to_string();
+        assert!(
+            !encoded.contains(secret),
+            "request body leaked key: {encoded}"
+        );
+    }
 }
 
 impl AnthropicProvider {

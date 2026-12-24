@@ -43,6 +43,12 @@ const PROBE_FIELDS: &[&str] = &[
 const PROBE_FORBIDDEN_ENV: &[&str] = &[
     "ATLAS_ISOLATION_HOST_CANARY",
     "ATLAS_HOST_SECRET",
+    "ATLAS_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+    "GITHUB_TOKEN",
+    "GENERIC_SECRET",
     "SSH_AUTH_SOCK",
     "DBUS_SESSION_BUS_ADDRESS",
     "LD_PRELOAD",
@@ -626,6 +632,12 @@ fn run_isolation_verification_inner(
     command
         .env("ATLAS_ISOLATION_HOST_CANARY", "must-not-enter-sandbox")
         .env("ATLAS_HOST_SECRET", "must-not-leak")
+        .env("ATLAS_API_KEY", "atlas-api-canary-secret")
+        .env("OPENAI_API_KEY", "openai-api-canary-secret")
+        .env("ANTHROPIC_API_KEY", "anthropic-api-canary-secret")
+        .env("AWS_SECRET_ACCESS_KEY", "aws-secret-canary")
+        .env("GITHUB_TOKEN", "github-token-canary")
+        .env("GENERIC_SECRET", "generic-secret-canary")
         .env("SSH_AUTH_SOCK", "/run/user/1000/ssh-agent.socket")
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
         .env("LD_PRELOAD", "/tmp/not-a-library.so");

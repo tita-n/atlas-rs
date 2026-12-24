@@ -1,5 +1,6 @@
 //! OpenAI-compatible chat completions provider.
 
+use std::fmt;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -25,12 +26,49 @@ use crate::types::{
 
 pub const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpenAiProvider {
     client: reqwest::Client,
     base_url: String,
     api_key: String,
     request_timeout: Duration,
+}
+
+impl fmt::Debug for OpenAiProvider {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenAiProvider")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[REDACTED]")
+            .field("request_timeout", &self.request_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod credential_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn provider_debug_redacts_credential_and_request_body_excludes_it() {
+        let secret = "atlas-openai-canary-secret-456";
+        let provider = OpenAiProvider::with_default_url(secret).expect("provider");
+        let debug = format!("{provider:?}");
+        assert!(
+            !debug.contains(secret),
+            "provider Debug leaked key: {debug}"
+        );
+
+        let body = OpenAiProvider::request_body(
+            &CompletionRequest::text("model", crate::types::Role::User, "hello"),
+            false,
+        );
+        let encoded = body.to_string();
+        assert!(
+            !encoded.contains(secret),
+            "request body leaked key: {encoded}"
+        );
+    }
 }
 
 impl OpenAiProvider {

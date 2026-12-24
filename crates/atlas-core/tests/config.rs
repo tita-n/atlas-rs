@@ -132,6 +132,26 @@ fn provider_config_round_trips_with_optional_base_url() {
 }
 
 #[test]
+fn provider_credentials_are_redacted_from_debug_but_remain_persistable() {
+    let secret = "atlas-config-canary-secret-123";
+    let config = Config::from_toml_str(&format!(
+        "[provider]\nkind = \"openai\"\napi_key = \"{secret}\"\n"
+    ))
+    .expect("provider config parses");
+
+    let debug = format!("{config:?}");
+    assert!(
+        !debug.contains(secret),
+        "config Debug leaked provider credential: {debug}"
+    );
+    let serialized = toml::to_string(&config).expect("credential config persists");
+    assert!(
+        serialized.contains(secret),
+        "provider credential must remain persistable in private config"
+    );
+}
+
+#[test]
 fn rejects_invalid_provider_configuration() {
     for (input, needle) in [
         (

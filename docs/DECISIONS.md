@@ -641,3 +641,27 @@ all sources, envelope shape/escaping/injection confinement, malformed origins,
 empty/control payload preservation, taint recording, and tainted gating. Full
 workspace checks: `cargo fmt --check`, `cargo clippy --all-targets -- -D
 warnings`, `cargo test` -> `passed=181 failed=0`.
+
+## D038 — Keep provider credentials out of model messages and sandbox env
+
+OpenAI and Anthropic provider credentials are used only as outbound HTTP
+authentication (`Authorization: Bearer` and `x-api-key` respectively); they are
+not fields in the JSON request body or model messages. `ProviderConfig`,
+`OpenAiProvider`, and `AnthropicProvider` have custom `Debug` output that
+replaces key values with `[REDACTED]`. The credential remains serializable in
+private local provider configuration because the CLI must persist setup; this
+is not model context. HTTP authentication to the selected provider is the
+intentional external credential use.
+
+Sandbox launch uses bubblewrap `--clearenv` and the existing fixed environment
+allowlist. The every-start in-sandbox probe now additionally rejects
+`ATLAS_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `AWS_SECRET_ACCESS_KEY`,
+`GITHUB_TOKEN`, and `GENERIC_SECRET`, alongside existing host-secret, D-Bus,
+SSH-agent, and loader variables. Host-side probe launch injects canary values
+for these names so the verified boundary actively tests their absence.
+
+Tests: config redaction/persistence (1), provider debug and request-body
+separation (2), and `cargo test -p atlas-sandbox --test isolation_start` (7
+passed, real in-sandbox verification). Full workspace checks:
+`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` ->
+`passed=184 failed=0`.
