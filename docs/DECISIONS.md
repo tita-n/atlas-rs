@@ -231,3 +231,30 @@ but before any visible answer event; buffered reasoning/whitespace is discarded
 for a failed target, and once visible text or a tool-call delta has been emitted
 a mid-stream failure propagates without replaying output. The final eligible
 error is returned if every target fails.
+
+
+## D025 — Bubblewrap containment
+
+`atlas-sandbox` provides `BubblewrapSandbox` and `SandboxSpec`, always using the
+fixed absolute `/usr/bin/bwrap` (never `PATH`). Every construction runs
+`/usr/bin/bwrap --help` and checks that all 21 emitted flags are present in the
+installed binary's help before building the command; flags were verified
+against installed bubblewrap 0.13.1 (Fedora `bubblewrap-0.13.1-1.fc45`) help
+and man page. Used flags: `--unshare-user`, `--unshare-ipc`, `--unshare-pid`,
+`--unshare-uts`, `--unshare-cgroup-try`, `--unshare-net`, `--disable-userns`,
+`--die-with-parent`, `--new-session`, `--clearenv`, `--setenv`, `--ro-bind`,
+`--bind`, `--symlink`, `--proc`, `--dev`, `--perms`, `--tmpfs`, `--dir`,
+`--chdir`, and `--cap-drop ALL --`. The root is an empty tmpfs; only `/usr`
+plus recreated `/bin`, `/sbin`, `/lib`, `/lib64` aliases and a fixed allowlist
+of `/etc` loader, identity, certificate, locale and time files are mounted
+read-only; the canonical workspace is mounted read-write at its own path and
+explicitly supplied toolchain paths are mounted read-only. Workspace/toolchain
+validation rejects the home directory, any ancestor of home, and whole system
+roots. `/tmp` is a fresh 1777 tmpfs per run and `HOME` is a private 0700
+`/tmp/atlas-home`. The environment is cleared and rebuilt with only `PATH`,
+`HOME`, and `TMPDIR` (plus bwrap's `PWD`). Network is disabled by default via
+`--unshare-net`; `with_network(true)` omits it for later approved grants. All
+capabilities are dropped last before `--`, `--disable-userns` blocks nested
+user namespaces, and `/run` is never mounted so D-Bus, SSH-agent, Wayland, and
+container sockets are absent. Integration probes from inside the sandbox
+observe `NoNewPrivs: 1` and all capability sets zero.

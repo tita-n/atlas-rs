@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/atlas-core",
     "crates/atlas-memory",
+    "crates/atlas-sandbox",
     "crates/atlas-llm",
     "crates/atlas-daemon",
     "crates/atlas-cli",

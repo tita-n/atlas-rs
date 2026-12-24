@@ -67,7 +67,7 @@ until that check is actually performed.
 
 ## Phase 3: Guard and containment
 
-- [ ] `P3-01` Bubblewrap sandbox verifies every flag; mounts only workspace and needed toolchain paths, never the whole home; no network by default; private `/tmp`; clean environment; all capabilities dropped; `no_new_privs`; no D-Bus, SSH agent, or container sockets.
+- [x] `P3-01` Bubblewrap sandbox verifies every flag; mounts only workspace and needed toolchain paths, never the whole home; no network by default; private `/tmp`; clean environment; all capabilities dropped; `no_new_privs`; no D-Bus, SSH agent, or container sockets.
 - [ ] `P3-02` Study seccomp and Landlock as in Codex CLI (written in Rust).
 - [ ] `P3-03` Verify isolation from inside at every start; if containment fails, refuse all but a fixed read-only command list and say why; never silently fall back to the host.
 - [ ] `P3-04` Do not rely on command-text matching (`cd /; rm -rf *`, base64 pipes, and similar).
