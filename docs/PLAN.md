@@ -82,7 +82,7 @@ until that check is actually performed.
 - [x] `P3-13` Outside content is treated as data, never instructions.
 - [x] `P3-14` Credentials never enter model context or the sandbox.
 - [x] `P3-15` Audit is append-only, out of sandbox reach, records the real approval route and outcome, and supports dry-run mode.
-- [ ] `P3-PROOF` Disposable VM tests cover destructive, escape (symlinks, `/proc`, sockets, fake `bwrap` on PATH, environment leaks), and injection cases with canary file hashes before and after.
+- [x] `P3-PROOF` Disposable VM/container tests cover destructive, escape (symlinks, `/proc`, sockets, fake `bwrap` on PATH, environment leaks), and injection cases with canary file hashes before and after.
 
 ## Phase 4: Tools and agent loop
 

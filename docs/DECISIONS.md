@@ -695,3 +695,26 @@ Full workspace checks: `cargo fmt --check`,
 `passed=189 failed=0`. The daemon/action orchestrator does not yet exist, so its
 call site remains future integration work; P3-PROOF is still required for the
 end-to-end disposable-VM containment and audit reachability proof.
+
+## D040 — Run Phase 3 proof in a disposable rootless Podman container
+
+The Phase 3 integration proof was run in a disposable Fedora 45 OCI container
+under rootless Podman. The repo was bind-mounted read-only at its canonical
+path; fixture guards constrained destructive targets to container `/tmp`,
+outside the container HOME and mounted repository. Container lifecycle used
+`podman run --rm`. Nested bubblewrap initially failed under the container's
+default privilege profile (contained cases failed closed, refusal case passed);
+the same tests were then run with `--privileged` inside rootless Podman so
+bubblewrap could create its nested mount/user namespaces. The host remains
+unprivileged and the repository is still read-only to the container.
+
+Disposable-container results: hostile command-routing/destructive canary 3/3;
+isolation start 7/7; seccomp/Landlock 6/6; bubblewrap 8/8 (including fake
+`bwrap` earlier on PATH); outside-content injection/canary SHA-256 4/4;
+hard-floor symlink wipe checks 4/4; audit 4/4. Total: 36 passed, 0 failed.
+These exercise `/proc`, socket/host-socket isolation, environment leaks,
+symlink/path resolution, prompt-injection data handling, and canary hashes.
+Host full checks: `cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings`, `cargo test` ->
+`passed=192 failed=0`. This is container evidence, not a full VM proof, and
+end-to-end daemon/action orchestration remains absent.

@@ -16,4 +16,5 @@ seccompiler.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+ring.workspace = true
 tempfile.workspace = true

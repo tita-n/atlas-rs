@@ -150,6 +150,61 @@ fn network_can_only_be_enabled_explicitly() {
 }
 
 #[test]
+fn fake_bwrap_earlier_on_path_is_never_used() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if std::env::var_os("ATLAS_FAKE_BWRAP_CHILD").is_some() {
+        let workspace = std::env::var_os("ATLAS_PROOF_WORKSPACE").expect("workspace env");
+        let marker = std::env::var_os("ATLAS_FAKE_BWRAP_MARKER").expect("marker env");
+        let result = BubblewrapSandbox::new(SandboxSpec::new(workspace).expect("spec"));
+        assert!(
+            result.is_ok(),
+            "fixed /usr/bin/bwrap should work despite hostile PATH: {result:?}"
+        );
+        assert!(
+            !Path::new(&marker).exists(),
+            "fake bwrap from PATH must not run"
+        );
+        return;
+    }
+
+    let root = workspace();
+    let fake_bin = root.path().join("fake-bin");
+    fs::create_dir(&fake_bin).expect("fake bin directory");
+    let marker = root.path().join("fake-bwrap-was-used");
+    let fake = fake_bin.join("bwrap");
+    fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nprintf invoked > '{}'\nexit 99\n",
+            marker.display()
+        ),
+    )
+    .expect("fake bwrap");
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).expect("executable fake");
+
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(fake_bin.clone()).chain(std::env::split_paths(&old_path)),
+    )
+    .expect("fake-first PATH");
+    let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "fake_bwrap_earlier_on_path_is_never_used",
+            "--nocapture",
+        ])
+        .env("PATH", path)
+        .env("ATLAS_FAKE_BWRAP_CHILD", "1")
+        .env("ATLAS_PROOF_WORKSPACE", root.path())
+        .env("ATLAS_FAKE_BWRAP_MARKER", &marker)
+        .status()
+        .expect("launch isolated child test");
+    assert!(status.success(), "child proof test failed: {status}");
+    assert!(!marker.exists(), "fake bwrap from PATH must not run");
+}
+
+#[test]
 fn rejects_unsafe_workspace_and_toolchain_roots() {
     let root = workspace();
     let file = root.path().join("file");

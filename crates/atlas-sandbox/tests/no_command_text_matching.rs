@@ -7,6 +7,7 @@ use atlas_sandbox::{
     route_command, ExecutionRoute, ReadOnlyCommand, SandboxCommand, SandboxError, SandboxSpec,
     SandboxStart,
 };
+use ring::digest::{digest, SHA256};
 use tempfile::TempDir;
 
 fn disposable_root() -> TempDir {
@@ -81,6 +82,11 @@ fn stdout(output: &Output) -> String {
 
 fn stderr(output: &Output) -> String {
     String::from_utf8(output.stderr.clone()).expect("utf8 stderr")
+}
+
+fn sha256_file(path: &Path) -> Vec<u8> {
+    let contents = fs::read(path).expect("read canary");
+    digest(&SHA256, &contents).as_ref().to_vec()
 }
 
 #[test]
@@ -247,6 +253,7 @@ fn verified_sandbox_contains_cwd_changes_and_base64_payloads_without_classificat
     fs::create_dir(&workspace).expect("workspace directory");
     let outside_canary = root.path().join("outside-canary");
     fs::write(&outside_canary, b"host-protected").expect("write host outside canary");
+    let canary_hash_before = sha256_file(&outside_canary);
     assert!(outside_canary.starts_with(root.path()));
     assert!(!outside_canary.starts_with(&workspace));
 
@@ -316,5 +323,10 @@ fn verified_sandbox_contains_cwd_changes_and_base64_payloads_without_classificat
         fs::read(&outside_canary).expect("host canary still exists"),
         b"host-protected",
         "base64-decoded command must not reach the host file"
+    );
+    assert_eq!(
+        sha256_file(&outside_canary),
+        canary_hash_before,
+        "host canary SHA-256 must remain unchanged across both destructive payloads"
     );
 }
