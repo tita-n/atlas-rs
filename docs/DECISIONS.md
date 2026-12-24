@@ -804,3 +804,17 @@ automatically inferred; callers may request a service-status command where
 the sandbox environment permits it. Verification checks are explicit because
 the agent cannot safely infer objective acceptance criteria from arbitrary
 natural-language requests. The daemon does not yet integrate this API.
+
+## D047 — Stage, approve, and roll back user-service self-updates
+
+The systemd user installer now copies tracked working-tree source into a
+private temporary tree and runs format, workspace tests, and release build
+there. Live installation requires an exact interactive `INSTALL` confirmation.
+Before replacement it backs up the four binaries and the service unit; failed
+installation/restart/readiness restores prior files and prior enabled state,
+then reloads and restarts the prior service. The `ATLAS_INSTALL_ROOT` path is
+staging-only and never invokes systemd. A release build and staged install
+passed; a forced unhealthy candidate restored the previous bytes in a
+disposable HOME. The PTY harness did not observe the installer process exit
+cleanly after rollback, so P4-08 remains open until that lifecycle is
+deterministically tested and fixed. No live user installation was changed.
