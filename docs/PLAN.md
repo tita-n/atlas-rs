@@ -63,7 +63,7 @@ until that check is actually performed.
 - [x] `P2-10` Reasoning-only replies are retried and never shown.
 - [x] `P2-11` Every request carries the instruction that the assistant is Atlas.
 - [x] `P2-12` Fallback to another provider or local model on network failure.
-- [ ] `P2-PROOF` Mock-server tests cover split chunks, errors, and dropped connections.
+- [x] `P2-PROOF` Mock-server tests cover split chunks, errors, and dropped connections.
 
 ## Phase 3: Guard and containment
 

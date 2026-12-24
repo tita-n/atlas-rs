@@ -41,6 +41,18 @@
 - `P2-04`: added `CancellationToken` support via `Provider::complete_with_cancel` and `Provider::stream_with_cancel` (default `complete`/`stream` wrap fresh tokens), `ProviderError::Cancelled`, pre-cancel checks, `tokio::select!` around request send/body and each stream read. `tests/cancellation.rs` (3 passed): hanging-server completion cancellation for both OpenAI and Anthropic, stalled-stream cancellation for both after one delivered delta, and pre-cancelled immediate return. Full workspace checks passed.
 - `P2-05`: provider-level `request_timeout` (default 120 s) configurable via `with_timeout` for both providers; `ProviderError::Timeout { provider }`. Completion applies timeout over send + body read; streaming applies it to stream start and each chunk read. `tests/timeouts.rs` (3 passed): hanging completions timeout for both providers, hanging stream starts timeout for both, stalled streams after a partial delta timeout for both. Full workspace checks passed.
 - `P2-06`: `RetryPolicy` (max total attempts, exponential backoff with cap) and `RetryingProvider<P: Provider>` wrapping any provider. Retries transient HTTP statuses (408/429/5xx), transport errors, and timeouts; does not retry 4xx client errors or cancellation; honors cancellation during in-flight attempts and backoff; retries stream-start failures before returning a stream while leaving mid-stream errors untouched. `tests/retry.rs` (5 passed): transient retry to success for both providers, max-attempts stop returning last error, no retry on 400, cancellation during backoff, and stream start retry with `stream:true` preserved. Full workspace checks passed (68 tests).
+- `P2-PROOF`: added `crates/atlas-llm/tests/mock_server_proof.rs` (5 passed) with local TCP mock servers for split transfer-encoding chunks across SSE/UTF-8 boundaries for both OpenAI and Anthropic (exact reassembled text and completion), structured HTTP 429 completion and 500 stream errors, dropped connections before response recovered by `RetryingProvider` for both providers, chunked mid-stream connection drops surfacing errors without a fake `Done`, and a dropped reasoning-only primary stream falling back to a local model without exposing failed reasoning or leaking the local model override. Together with existing provider/stream/retry/timeout/cancellation/reasoning/identity/fallback mock-server tests this closes the Phase 2 proof. Commands run: `cargo fmt --check` (pass), `cargo clippy --all-targets -- -D warnings` (pass), `cargo test` -> `passed=112 failed=0`.
+
+## Phase 2 report
+
+- Done with command/output evidence:
+  - `P2-01`, `P2-02`, `P2-03`, `P2-04`, `P2-05`, `P2-06`, `P2-07`, `P2-08`, `P2-09`, `P2-10`, `P2-11`, `P2-12`, `P2-PROOF`.
+  - All tests are real local mock-server/provider tests; full workspace `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` passed with `passed=112 failed=0`.
+- Partial: none for Phase 2.
+- Missing until later phases: wiring `atlas-llm` providers into the daemon/agent loop, fallback configuration UI, live user API-key/network operation (only local mock servers were exercised; no paid external API call was made), and tool execution. These belong to later phases or require user credentials/consent.
+- Only the user's real voice and microphone can confirm: none for Phase 2; voice starts in Phase 6.
+- Next: Phase 3 (Guard and containment), starting with `P3-01`.
+
 
 ## Phase 1 report
 
