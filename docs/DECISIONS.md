@@ -770,6 +770,15 @@ eviction and fail-closed preservation. Full checks:
 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
 `cargo test` -> `passed=204 failed=0`.
 
+## D045 — Prompt-level task planning guidance
+
+P4-06 adds a system instruction asking the model to briefly plan non-trivial
+tasks and then take the direct route, while handling trivial tasks directly.
+Caller-provided system messages are preserved. Planning is currently
+model-directed rather than a separate planner phase; task complexity detection
+and plan-shape validation are not deterministic yet. A provider-contract test
+checks that the guidance and caller instruction are both present.
+
 ## D044 — Explicit acceptance checks before reporting verified completion
 
 P4-05 adds `Agent::run_verified` with caller-declared checks for workspace file

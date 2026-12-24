@@ -11,6 +11,8 @@ use atlas_tools::{ToolExecutor, ToolRequest};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+const TASK_GUIDANCE: &str = "For non-trivial tasks, state a brief, actionable plan before using tools; then take the direct route and avoid unnecessary exploration. For trivial requests, answer or act directly.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentConfig {
     pub model: String,
@@ -161,6 +163,12 @@ impl Agent {
     ) -> Result<AgentResult, AgentError> {
         if !messages.iter().any(|message| message.role == Role::User) {
             return Err(AgentError::MissingUserMessage);
+        }
+        if !messages
+            .iter()
+            .any(|message| message.role == Role::System && message.content == TASK_GUIDANCE)
+        {
+            messages.insert(0, Message::text(Role::System, TASK_GUIDANCE));
         }
         let definitions = tool_definitions();
         let mut steps = 0usize;

@@ -119,6 +119,12 @@ async fn gathers_context_executes_tool_and_returns_followup_answer() {
         .messages
         .iter()
         .any(|message| message.content == "Preserve this operator constraint."));
+    assert!(requests[0].messages.iter().any(|message| {
+        message.role == Role::System
+            && message
+                .content
+                .contains("For non-trivial tasks, state a brief")
+    }));
     assert!(requests[1]
         .messages
         .iter()

@@ -3,7 +3,7 @@
 ## Current state
 
 - Phase 1: complete; all P1 checkboxes and ARCH-05/06/09 are ticked.
-- Next: Phase 4 (Tools and agent loop) per SPEC/PLAN; P4-01 through P4-05 done, continuing with P4-06.
+- Next: Phase 4 (Tools and agent loop) per SPEC/PLAN; P4-01 through P4-06 done, continuing with P4-07.
 - Session start: read `docs/SPEC.md`, `docs/PLAN.md`, and `docs/PROGRESS.md` before touching code.
 - New Rust workspace: `/home/titan/atlas-rust` (separate from the read-only TypeScript repo).
 - Toolchain: rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1 (3acc79c0f 2026-11-05).
@@ -87,6 +87,8 @@
 
 - `P4-05`: added `Agent::run_verified` with explicit `VerificationCheck::{FileExists, CommandSucceeds}` acceptance checks. Checks execute against real workspace state after the model loop; shell checks remain routed through the sandbox. Results are carried in `AgentResult.verifications`, and failures are appended plainly to the answer instead of allowing an unverified completion claim to stand. Test creates a real file, validates it with a real shell command, and confirms a failing check is surfaced. Service state can be checked via a caller-supplied sandbox command where available, but is not probed automatically. Targeted test passed; full workspace verification is being run with subsequent Phase 4 checks.
 
+- `P4-06`: the agent loop now supplies a system instruction to briefly plan non-trivial work and then take the direct route, while directing trivial requests to act or answer directly. Existing caller system instructions remain intact. A scripted-provider regression test verifies the guidance reaches model requests alongside the caller's instruction. This is model-directed planning guidance, not a separately enforced planning phase; it does not currently detect task complexity deterministically.
+
 
 ## Phase 2 report
 
@@ -109,7 +111,7 @@
 ## Next
 
 1. Phase 2: continuing `atlas-llm` — mock-server streaming, tool-call assembly, cancellation, timeouts, retries/backoff, models.dev catalog/cache, setup key flow, reasoning stripping, reasoning-only retry, identity injection, fallback; mock-server proof.
-2. Phase 3: `P3-01` through `P3-PROOF` done; Phase 4: `P4-01` through `P4-05` done, continuing with `P4-06` (brief planning for non-trivial tasks).
+2. Phase 3: `P3-01` through `P3-PROOF` done; Phase 4: `P4-01` through `P4-06` done, continuing with `P4-07` (coding environment and external-agent workflow).
 
 ## How to run
 
