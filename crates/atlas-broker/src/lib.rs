@@ -17,6 +17,10 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod store;
+
+pub use store::{ApprovalStatus, BrokerStore, Grant, GrantScope, RootApproval, RootAuthorization};
+
 /// Fixed executable used for package installation.
 pub const DNF_PROGRAM: &str = "/usr/bin/dnf";
 /// Fixed executable used for enabling services.
@@ -369,6 +373,30 @@ pub enum BrokerError {
     InvalidFolder { reason: String },
     #[error("invalid root command: {reason}")]
     InvalidRootCommand { reason: String },
+    #[error("invalid grant scope: {reason}")]
+    InvalidScope { reason: String },
+    #[error("invalid grant revocation reason: {reason}")]
+    InvalidRevokeReason { reason: String },
+    #[error("action kind {kind} cannot be stored as a grant; root commands need per-use approval")]
+    GrantNotAllowed { kind: BrokerActionKind },
+    #[error("grant {id} was not found")]
+    GrantNotFound { id: i64 },
+    #[error("grant {id} is already revoked")]
+    AlreadyRevoked { id: i64 },
+    #[error("approval {id} was not found")]
+    ApprovalNotFound { id: i64 },
+    #[error("approval {id} is {status:?}, not pending")]
+    ApprovalNotPending { id: i64, status: ApprovalStatus },
+    #[error("approval command mismatch: shown command was {expected:?}, provided {provided:?}")]
+    ApprovalCommandMismatch { expected: String, provided: String },
+    #[error("approval is required for this invocation: {command_display}")]
+    ApprovalRequired { command_display: String },
+    #[error("action kind {kind} is not a free-form root command")]
+    NotRootAction { kind: BrokerActionKind },
+    #[error("stored broker state is corrupt: {reason}")]
+    CorruptStoredAction { reason: String },
+    #[error("broker storage error: {detail}")]
+    Storage { detail: String },
 }
 
 fn invalid_package(reason: impl Into<String>) -> BrokerError {

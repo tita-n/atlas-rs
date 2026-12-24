@@ -387,3 +387,38 @@ enforcement belong to `P3-06`. `crates/atlas-broker/tests/typed_actions.rs`
 (5 passed) covers the closed action set, strict JSON rejection, fixed argv
 construction, malicious input rejection, typed grants, revalidation, and root
 argv preservation; full workspace checks passed with `passed=148 failed=0`.
+
+## D030 — Persistent canonical grants and one-time verbatim root approval
+
+SQLite schema version 2 adds `approvals.consumed_at`, an approval
+`(action, status)` index, and a partial unique index on active grants
+`(scope, action) WHERE revoked_at IS NULL`, so duplicate active grants are
+rejected even at the database layer. `atlas-memory` exposes grant and approval
+row operations, including an atomic transaction that consumes one approved
+approval by setting `consumed_at`.
+
+`atlas-broker::BrokerStore` persists grants in the Atlas database (opened
+through the existing private-file guard). `GrantScope` is validated and
+grantable actions are canonicalized to typed JSON before storage: package names,
+normalized `.service` units, normalized host/port, and canonical folder paths.
+`grant` is idempotent for an active canonical action and returns the existing
+record; `list_grants` returns active and revoked history ordered by id,
+optionally scoped; `revoke_grant` requires a non-empty bounded control-free
+reason, sets `revoked_at`/`revoked_reason`, and keeps the row listed; regranting
+after revocation creates a new active id. `is_granted` checks exact canonical
+action equality, and `run_as_root` is never grantable (`GrantNotAllowed`). Stored
+grant rows are re-parsed and checked for canonical form before use, failing
+closed as corrupt instead of trusting the database string.
+
+Free-form root commands use the existing approvals table but cannot be granted.
+`request_root_approval` validates and stores the exact root action JSON plus its
+full POSIX-quoted command display. `approve_root_approval` only transitions a
+pending request when the caller echoes that exact display verbatim; mismatches
+leave it pending, and denial or non-pending decisions return errors. Each call
+to `authorize_root_once` atomically consumes one unconsumed approved row for the
+exact action JSON, returning its approval id, action, and full display; reuse or
+a changed command yields `ApprovalRequired`. Crash/reopen tests confirm consumed
+approvals stay consumed and new approval requests are required for each
+invocation. Actual privileged execution and integration with autonomy/immutable
+audit remain later Phase 3 tasks. `crates/atlas-broker/tests/grants_and_root_approval.rs`
+(3 passed) and full workspace checks passed with `passed=151 failed=0`.

@@ -26,7 +26,7 @@ fn opens_private_database_and_applies_initial_migration() {
 
     let db = Database::open(&db_path).expect("database opens");
     assert_eq!(db.schema_version().expect("version"), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 1);
+    assert_eq!(SCHEMA_VERSION, 2);
 
     let mode = fs::metadata(&db_path)
         .expect("database metadata")
@@ -131,6 +131,15 @@ fn schema_enforces_constraints_and_append_only_audit() {
          INSERT INTO audit (event_type, actor, payload) VALUES ('start', 'daemon', '{}');",
     )
     .expect("valid inserts");
+
+    let duplicate_active_grant = conn.execute(
+        "INSERT INTO grants (scope, action) VALUES ('workspace', 'write')",
+        [],
+    );
+    assert!(
+        duplicate_active_grant.is_err(),
+        "duplicate active grants must be rejected"
+    );
 
     let invalid_role = conn.execute(
         "INSERT INTO messages (role, content) VALUES ('invalid', 'x')",

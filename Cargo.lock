@@ -98,6 +98,7 @@ dependencies = [
 name = "atlas-broker"
 version = "0.1.0"
 dependencies = [
+ "atlas-memory",
  "serde",
  "serde_json",
  "tempfile",

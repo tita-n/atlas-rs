@@ -10,6 +10,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+atlas-memory = { path = "../atlas-memory" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
