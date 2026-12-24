@@ -4,6 +4,7 @@ mod anthropic;
 mod assembler;
 mod catalog;
 mod error;
+mod fallback;
 mod identity;
 mod openai;
 mod provider;
@@ -19,6 +20,7 @@ pub use catalog::{
     CATALOG_REFRESH_INTERVAL, MODELS_DEV_URL,
 };
 pub use error::ProviderError;
+pub use fallback::{FallbackProvider, FallbackTarget};
 pub use identity::{ensure_identity_instruction, ATLAS_IDENTITY, ATLAS_IDENTITY_INSTRUCTION};
 pub use openai::{OpenAiProvider, OPENAI_DEFAULT_BASE_URL};
 pub use provider::{Provider, ProviderStream, DEFAULT_REQUEST_TIMEOUT};

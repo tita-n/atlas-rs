@@ -216,3 +216,18 @@ message when absent and leaves an existing copy in place. Anthropic joins all
 system messages into its top-level `system` field, with identity first, while
 OpenAI sends them in order as system messages; existing system prompts are
 preserved.
+
+## D024 — Provider fallback
+
+`FallbackProvider` wraps an ordered non-empty chain of `FallbackTarget`s, each
+holding any `Provider` plus an optional per-target model name. This lets a
+cloud OpenAI/Anthropic provider fall back to another provider or an
+OpenAI-compatible local model endpoint while sending the local model's own name
+(the request retains identity injection and all other fields). Completion and
+stream setup fall back on transport (`Http`), `Timeout`, `Stream`, and transient
+HTTP 408/429/5xx failures; 4xx client errors and `Cancelled` are returned
+immediately. Streaming additionally falls back if a provider fails after setup
+but before any visible answer event; buffered reasoning/whitespace is discarded
+for a failed target, and once visible text or a tool-call delta has been emitted
+a mid-stream failure propagates without replaying output. The final eligible
+error is returned if every target fails.
