@@ -755,3 +755,17 @@ without dropping the user's instructions. The daemon does not yet construct or
 invoke this library. Full checks: `cargo fmt --check`,
 `cargo clippy --all-targets -- -D warnings`, `cargo test` ->
 `passed=202 failed=0`.
+
+## D043 — Preserve user/system instructions when fitting agent context
+
+P4-04 gives the agent a configurable approximate context budget (default
+32,000 tokens). The estimator uses UTF-8 byte length divided by four, rounded
+up, plus four framing tokens per message; this is deterministic but not a
+provider tokenizer. To fit, the loop evicts oldest assistant/tool history and
+keeps all system and user messages verbatim. If those pinned messages exceed
+the budget, it fails before making a provider request instead of dropping
+instructions. Tool-schema and provider-hidden token overhead are not included
+and remain a limitation for future provider-aware budgeting. Tests cover
+eviction and fail-closed preservation. Full checks:
+`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+`cargo test` -> `passed=204 failed=0`.

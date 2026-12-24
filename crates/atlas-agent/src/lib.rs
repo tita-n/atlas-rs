@@ -16,6 +16,10 @@ pub struct AgentConfig {
     pub model: String,
     pub max_steps: usize,
     pub repeated_failure_limit: usize,
+    /// Approximate prompt-token budget. Messages are estimated at four UTF-8
+    /// bytes per token plus per-message overhead; provider-specific tool
+    /// schemas and hidden tokens are not included.
+    pub max_context_tokens: usize,
 }
 
 impl Default for AgentConfig {
@@ -24,6 +28,7 @@ impl Default for AgentConfig {
             model: "default".to_owned(),
             max_steps: 12,
             repeated_failure_limit: 3,
+            max_context_tokens: 32_000,
         }
     }
 }
@@ -45,6 +50,11 @@ pub enum AgentError {
     StepLimit { max_steps: usize },
     #[error("agent context must include at least one user message")]
     MissingUserMessage,
+    #[error("system and user instructions require approximately {required_tokens} tokens, exceeding the context budget of {max_tokens}")]
+    InstructionsExceedContext {
+        required_tokens: usize,
+        max_tokens: usize,
+    },
     #[error("tool {tool} failed identically {failures} times; stopping the loop")]
     RepeatedFailure { tool: String, failures: usize },
     #[error("tool call {name} has invalid arguments: {reason}")]
@@ -82,6 +92,11 @@ impl Agent {
                 reason: "repeated_failure_limit must be greater than zero",
             });
         }
+        if config.max_context_tokens == 0 {
+            return Err(AgentError::InvalidConfig {
+                reason: "max_context_tokens must be greater than zero",
+            });
+        }
         Ok(Self {
             provider,
             tools: ToolExecutor::new(workspace)?,
@@ -114,6 +129,7 @@ impl Agent {
                     max_steps: self.config.max_steps,
                 });
             }
+            fit_context(&mut messages, self.config.max_context_tokens)?;
             let request = CompletionRequest {
                 model: self.config.model.clone(),
                 messages: messages.clone(),
@@ -198,6 +214,48 @@ impl Agent {
         };
         Ok(format!("{}{}", output.text, truncation))
     }
+}
+
+/// Keeps every system/user message intact and removes the oldest non-user
+/// history first until the approximate token budget is met. If instructions
+/// alone exceed the budget, fail explicitly rather than silently dropping
+/// them.
+fn fit_context(messages: &mut Vec<Message>, max_tokens: usize) -> Result<(), AgentError> {
+    let pinned_tokens = messages
+        .iter()
+        .filter(|message| matches!(message.role, Role::System | Role::User))
+        .map(estimate_message_tokens)
+        .sum::<usize>();
+    if pinned_tokens > max_tokens {
+        return Err(AgentError::InstructionsExceedContext {
+            required_tokens: pinned_tokens,
+            max_tokens,
+        });
+    }
+
+    while estimate_context_tokens(messages) > max_tokens {
+        let Some(index) = messages
+            .iter()
+            .position(|message| !matches!(message.role, Role::System | Role::User))
+        else {
+            return Err(AgentError::InstructionsExceedContext {
+                required_tokens: pinned_tokens,
+                max_tokens,
+            });
+        };
+        messages.remove(index);
+    }
+    Ok(())
+}
+
+fn estimate_context_tokens(messages: &[Message]) -> usize {
+    messages.iter().map(estimate_message_tokens).sum()
+}
+
+fn estimate_message_tokens(message: &Message) -> usize {
+    // Four bytes/token is a conservative, deterministic approximation for
+    // English prose, with four tokens reserved for role/message framing.
+    message.content.len().div_ceil(4).saturating_add(4)
 }
 
 fn tool_message(call: &ToolCall, content: &str) -> Message {

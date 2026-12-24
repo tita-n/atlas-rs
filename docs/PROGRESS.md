@@ -3,7 +3,7 @@
 ## Current state
 
 - Phase 1: complete; all P1 checkboxes and ARCH-05/06/09 are ticked.
-- Next: Phase 4 (Tools and agent loop) per SPEC/PLAN; P4-01 through P4-03 done, continuing with P4-04.
+- Next: Phase 4 (Tools and agent loop) per SPEC/PLAN; P4-01 through P4-04 done, continuing with P4-05.
 - Session start: read `docs/SPEC.md`, `docs/PLAN.md`, and `docs/PROGRESS.md` before touching code.
 - New Rust workspace: `/home/titan/atlas-rust` (separate from the read-only TypeScript repo).
 - Toolchain: rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1 (3acc79c0f 2026-11-05).
@@ -83,6 +83,8 @@
 
 - `P4-03`: added `atlas-agent` with a bounded model/tool loop using the existing `Provider` interface and `atlas-tools`. `Agent::run` starts with user context; `run_with_context` preserves caller-provided messages (including system constraints), sends the six typed tool definitions, appends assistant tool-call and tool-result messages, executes calls, and returns the model's final answer. Config rejects empty model and zero step/repeated-failure limits; model-step cap is enforced before any tool call that would require another model turn. Repeated identical failing calls are keyed by tool name+arguments (not provider-generated call ID) and stop at the configured threshold; successful execution clears that call's failure count. Invalid arguments and unknown tools are returned as tool errors for a subsequent model turn. `crates/atlas-agent/tests/agent_loop.rs` (5 passed) verifies context retention, tool definition surface, actual workspace write, follow-up answer, no execution beyond max steps, repeated failure stop, malformed/unknown tool feedback, and config validation. Full checks passed: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` -> `passed=202 failed=0`. This is the loop library only; daemon integration and P4-04 context trimming are not yet implemented.
 
+- `P4-04`: added `AgentConfig::max_context_tokens` (default 32,000) and a deterministic approximate estimator (four UTF-8 bytes per token plus four framing tokens per message). Before each model request, the loop removes oldest assistant/tool history until the budget fits, while preserving every system and user message byte-for-byte. If pinned instructions alone exceed the budget, it returns `InstructionsExceedContext` without calling the provider rather than silently discarding instructions. Tests (7 agent-loop tests) verify old assistant/tool history is trimmed, system/user instructions remain, and an over-budget user request fails before provider invocation. Full workspace checks passed: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` -> `passed=204 failed=0`. Limitation: the budget is an estimate and excludes provider-specific tool-schema/hidden-token overhead; daemon integration remains pending.
+
 
 ## Phase 2 report
 
@@ -105,7 +107,7 @@
 ## Next
 
 1. Phase 2: continuing `atlas-llm` — mock-server streaming, tool-call assembly, cancellation, timeouts, retries/backoff, models.dev catalog/cache, setup key flow, reasoning stripping, reasoning-only retry, identity injection, fallback; mock-server proof.
-2. Phase 3: `P3-01` through `P3-PROOF` done; Phase 4: `P4-01` through `P4-03` done, continuing with `P4-04` (context-size trimming without losing user instructions).
+2. Phase 3: `P3-01` through `P3-PROOF` done; Phase 4: `P4-01` through `P4-04` done, continuing with `P4-05` (verify actual result state before reporting completion).
 
 ## How to run
 

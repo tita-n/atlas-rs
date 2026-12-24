@@ -98,6 +98,7 @@ async fn gathers_context_executes_tool_and_returns_followup_answer() {
             model: "test-model".to_owned(),
             max_steps: 4,
             repeated_failure_limit: 2,
+            max_context_tokens: 10_000,
         },
     )
     .expect("agent");
@@ -159,6 +160,7 @@ async fn max_step_limit_stops_before_an_extra_tool_execution() {
             model: "test-model".to_owned(),
             max_steps: 1,
             repeated_failure_limit: 2,
+            max_context_tokens: 10_000,
         },
     )
     .expect("agent");
@@ -195,6 +197,7 @@ async fn repeated_identical_tool_failures_stop_the_loop() {
             model: "test-model".to_owned(),
             max_steps: 5,
             repeated_failure_limit: 2,
+            max_context_tokens: 10_000,
         },
     )
     .expect("agent");
@@ -226,6 +229,7 @@ async fn malformed_and_unknown_tool_calls_are_reported_to_model() {
             model: "test-model".to_owned(),
             max_steps: 3,
             repeated_failure_limit: 2,
+            max_context_tokens: 10_000,
         },
     )
     .expect("agent");
@@ -242,6 +246,73 @@ async fn malformed_and_unknown_tool_calls_are_reported_to_model() {
     }));
 }
 
+#[tokio::test]
+async fn context_budget_drops_old_assistant_tool_history_but_keeps_instructions() {
+    let root = tempfile::tempdir().expect("workspace");
+    let provider = ScriptedProvider::new([completion("done", vec![])]);
+    let agent = Agent::new(
+        Arc::new(provider.clone()),
+        root.path(),
+        AgentConfig {
+            model: "test-model".to_owned(),
+            max_steps: 2,
+            repeated_failure_limit: 2,
+            max_context_tokens: 32,
+        },
+    )
+    .expect("agent");
+
+    let system = "Keep the operator constraint.";
+    let user = "Finish the current request.";
+    let result = agent
+        .run_with_context(vec![
+            Message::text(Role::System, system),
+            Message::text(Role::User, user),
+            Message::text(Role::Assistant, "old assistant response ".repeat(40)),
+            Message::text(Role::Tool, "old tool result ".repeat(40)),
+        ])
+        .await
+        .expect("history trimmed");
+    assert_eq!(result.answer, "done");
+
+    let requests = provider.requests.lock().expect("request lock");
+    let messages = &requests[0].messages;
+    assert!(messages
+        .iter()
+        .any(|message| message.role == Role::System && message.content == system));
+    assert!(messages
+        .iter()
+        .any(|message| message.role == Role::User && message.content == user));
+    assert!(!messages
+        .iter()
+        .any(|message| message.content.starts_with("old ")));
+}
+
+#[tokio::test]
+async fn context_budget_fails_instead_of_dropping_user_instructions() {
+    let root = tempfile::tempdir().expect("workspace");
+    let provider = ScriptedProvider::new([completion("should not run", vec![])]);
+    let agent = Agent::new(
+        Arc::new(provider.clone()),
+        root.path(),
+        AgentConfig {
+            model: "test-model".to_owned(),
+            max_steps: 2,
+            repeated_failure_limit: 2,
+            max_context_tokens: 8,
+        },
+    )
+    .expect("agent");
+
+    assert!(matches!(
+        agent
+            .run("A user instruction that is larger than the tiny budget")
+            .await,
+        Err(AgentError::InstructionsExceedContext { max_tokens: 8, .. })
+    ));
+    assert_eq!(provider.request_count(), 0);
+}
+
 #[test]
 fn config_rejects_zero_step_or_repeat_limits() {
     let root = tempfile::tempdir().expect("workspace");
@@ -253,6 +324,7 @@ fn config_rejects_zero_step_or_repeat_limits() {
             model: "test-model".to_owned(),
             max_steps: 0,
             repeated_failure_limit: 1,
+            max_context_tokens: 10_000,
         },
     )
     .err()
@@ -267,6 +339,7 @@ fn config_rejects_zero_step_or_repeat_limits() {
             model: "test-model".to_owned(),
             max_steps: 1,
             repeated_failure_limit: 0,
+            max_context_tokens: 10_000,
         },
     )
     .err()
