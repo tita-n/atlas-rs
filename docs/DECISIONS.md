@@ -820,3 +820,25 @@ prior binary/unit hashes matched after rollback, the old daemon process
 remained running, `atlas ping` passed against the restored install, and no
 test-scoped child processes remained. No live user installation was changed
 for the forced-failure proof.
+
+## D048 — TPM-sealed system credential with separate passphrase recovery
+
+Use systemd's system service manager to decrypt a TPM2-encrypted credential via
+`LoadCredentialEncrypted=` and pass its plaintext only into the dedicated
+`atlas-keep` service credential directory. The local `systemd-creds(1)` and
+`systemd.exec(5)` pages are from systemd 262.2 and document `--with-key=tpm2`,
+system-manager credentials, and read-only credential delivery restricted to
+the unit user plus root. This means the Keep service account itself does not
+need `/dev/tpm*` access; no TPM udev rule or device permission change is needed.
+Provisioning/encrypting the credential still needs an authorized process with
+TPM access, expected to be the system manager/root setup path.
+
+TPM-sealed credentials are local-machine-bound and are not the recovery copy.
+The application recovery envelope wraps a 32-byte master key with
+PBKDF2-HMAC-SHA256 (600,000 iterations), a random 16-byte salt and AES-256-GCM
+with a random 12-byte nonce. Owner/record/purpose context is authenticated as
+AEAD associated data; wrong passphrase, context mismatch or tampering fails
+closed. A test-only master key encrypted a test-only vault record, then the
+record was opened using the passphrase-recovered key, modeling an unavailable
+TPM. The primitive has no persistence or service integration yet, and this
+decision does not authorize any privileged commands.

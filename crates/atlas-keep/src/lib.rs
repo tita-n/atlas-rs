@@ -1,8 +1,17 @@
 use std::fmt;
+use std::num::NonZeroU32;
 
+use ring::pbkdf2;
 use ring::rand::SecureRandom;
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
+
+const RECOVERY_PBKDF2_ITERATIONS: u32 = 600_000;
+const RECOVERY_SALT_BYTES: usize = 16;
+const RECOVERY_NONCE_BYTES: usize = 12;
+const RECOVERY_KEY_BYTES: usize = 32;
+const MIN_RECOVERY_PASSPHRASE_BYTES: usize = 12;
+const MAX_RECOVERY_PASSPHRASE_BYTES: usize = 4096;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum VaultError {
@@ -14,6 +23,10 @@ pub enum VaultError {
     AuthenticationFailed,
     #[error("vault envelope version is not supported")]
     UnsupportedVersion,
+    #[error("recovery passphrase must be between 12 and 4096 bytes")]
+    InvalidPassphrase,
+    #[error("recovery envelope is malformed")]
+    InvalidRecoveryEnvelope,
 }
 
 /// Non-secret identity metadata used as AES-256-GCM associated data.
@@ -81,6 +94,40 @@ impl EncryptedEnvelope {
 
     pub fn ciphertext(&self) -> &[u8] {
         &self.ciphertext
+    }
+}
+
+/// Passphrase-wrapped master key for offline recovery. The passphrase-derived
+/// key is never stored in the envelope.
+pub struct RecoveryEnvelope {
+    version: u8,
+    salt: [u8; RECOVERY_SALT_BYTES],
+    nonce: [u8; RECOVERY_NONCE_BYTES],
+    ciphertext: Vec<u8>,
+}
+
+impl RecoveryEnvelope {
+    pub fn version(&self) -> u8 {
+        self.version
+    }
+
+    pub fn salt(&self) -> &[u8; RECOVERY_SALT_BYTES] {
+        &self.salt
+    }
+
+    pub fn ciphertext(&self) -> &[u8] {
+        &self.ciphertext
+    }
+}
+
+impl fmt::Debug for RecoveryEnvelope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecoveryEnvelope")
+            .field("version", &self.version)
+            .field("salt", &"[REDACTED]")
+            .field("nonce", &"[REDACTED]")
+            .field("ciphertext", &"[REDACTED]")
+            .finish()
     }
 }
 
@@ -176,6 +223,97 @@ pub fn decrypt(
     Ok(Zeroizing::new(plaintext))
 }
 
+/// Wraps a vault master key using a passphrase-derived AES-256-GCM key.
+///
+/// The resulting recovery envelope is independent of TPM state. Callers must
+/// collect the passphrase through a private prompt and store this envelope
+/// separately from the TPM-sealed key and encrypted records.
+pub fn seal_recovery_key(
+    master_key: &[u8],
+    passphrase: &[u8],
+    context: &VaultContext,
+) -> Result<RecoveryEnvelope, VaultError> {
+    validate_master_key(master_key)?;
+    validate_recovery_passphrase(passphrase)?;
+
+    let mut salt = [0_u8; RECOVERY_SALT_BYTES];
+    let mut nonce = [0_u8; RECOVERY_NONCE_BYTES];
+    let random = ring::rand::SystemRandom::new();
+    random
+        .fill(&mut salt)
+        .and_then(|_| random.fill(&mut nonce))
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+
+    let iterations =
+        NonZeroU32::new(RECOVERY_PBKDF2_ITERATIONS).ok_or(VaultError::InvalidRecoveryEnvelope)?;
+    let mut wrapping_key = Zeroizing::new([0_u8; RECOVERY_KEY_BYTES]);
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        iterations,
+        &salt,
+        passphrase,
+        &mut wrapping_key[..],
+    );
+    let mut aad = encode_context(b"atlas-keep/recovery/v1", context);
+    let ciphertext = seal(&wrapping_key[..], &nonce, &aad, master_key)?;
+    wrapping_key.zeroize();
+    aad.zeroize();
+
+    Ok(RecoveryEnvelope {
+        version: 1,
+        salt,
+        nonce,
+        ciphertext,
+    })
+}
+
+/// Recovers a master key from a passphrase-wrapped recovery envelope.
+pub fn open_recovery_key(
+    passphrase: &[u8],
+    context: &VaultContext,
+    envelope: &RecoveryEnvelope,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    validate_recovery_passphrase(passphrase)?;
+    if envelope.version != 1 {
+        return Err(VaultError::UnsupportedVersion);
+    }
+    if envelope.ciphertext.len() < ring::aead::AES_256_GCM.tag_len() {
+        return Err(VaultError::InvalidRecoveryEnvelope);
+    }
+
+    let iterations =
+        NonZeroU32::new(RECOVERY_PBKDF2_ITERATIONS).ok_or(VaultError::InvalidRecoveryEnvelope)?;
+    let mut wrapping_key = Zeroizing::new([0_u8; RECOVERY_KEY_BYTES]);
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        iterations,
+        &envelope.salt,
+        passphrase,
+        &mut wrapping_key[..],
+    );
+    let mut aad = encode_context(b"atlas-keep/recovery/v1", context);
+    let recovered_key = Zeroizing::new(open(
+        &wrapping_key[..],
+        &envelope.nonce,
+        &aad,
+        &envelope.ciphertext,
+    )?);
+    wrapping_key.zeroize();
+    aad.zeroize();
+    if recovered_key.len() != RECOVERY_KEY_BYTES {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(recovered_key)
+}
+
+fn validate_recovery_passphrase(passphrase: &[u8]) -> Result<(), VaultError> {
+    if !(MIN_RECOVERY_PASSPHRASE_BYTES..=MAX_RECOVERY_PASSPHRASE_BYTES).contains(&passphrase.len())
+    {
+        return Err(VaultError::InvalidPassphrase);
+    }
+    Ok(())
+}
+
 fn validate_master_key(master_key: &[u8]) -> Result<(), VaultError> {
     if master_key.len() == 32 {
         Ok(())
@@ -238,7 +376,7 @@ fn append_part(encoded: &mut Vec<u8>, part: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{decrypt, encrypt, VaultContext, VaultError};
+    use super::{decrypt, encrypt, open_recovery_key, seal_recovery_key, VaultContext, VaultError};
 
     #[test]
     fn ciphertext_tampering_fails_authentication() {
@@ -255,6 +393,26 @@ mod tests {
 
         assert_eq!(
             decrypt(&key, "key-1", &context, &envelope).err(),
+            Some(VaultError::AuthenticationFailed)
+        );
+    }
+
+    #[test]
+    fn recovery_ciphertext_tampering_fails_authentication() {
+        let master_key = [0x63; 32];
+        let passphrase = b"test-only recovery phrase with enough entropy";
+        let context =
+            VaultContext::new("owner", "master-key-v1", "recovery").expect("valid context");
+        let mut envelope =
+            seal_recovery_key(&master_key, passphrase, &context).expect("seal recovery key");
+        let last = envelope
+            .ciphertext
+            .last_mut()
+            .expect("GCM ciphertext includes an authentication tag");
+        *last ^= 1;
+
+        assert_eq!(
+            open_recovery_key(passphrase, &context, &envelope).err(),
             Some(VaultError::AuthenticationFailed)
         );
     }

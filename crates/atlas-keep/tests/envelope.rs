@@ -1,4 +1,6 @@
-use atlas_keep::{decrypt, encrypt, VaultContext, VaultError};
+use atlas_keep::{
+    decrypt, encrypt, open_recovery_key, seal_recovery_key, VaultContext, VaultError,
+};
 
 fn context(owner: &str, record: &str, purpose: &str) -> VaultContext {
     VaultContext::new(owner, record, purpose).expect("valid context")
@@ -92,5 +94,60 @@ fn rejects_invalid_keys_and_context_without_producing_an_envelope() {
     assert_eq!(
         encrypt(&[1; 32], "", &context("owner", "record", "purpose"), b"x").err(),
         Some(VaultError::InvalidContext)
+    );
+}
+
+#[test]
+fn passphrase_recovery_opens_test_vault_when_tpm_key_is_unavailable() {
+    let tpm_unavailable_master = [0x71; 32];
+    let passphrase = b"test-only recovery phrase with enough entropy";
+    let recovery_context = context("atlas-user", "master-key-v1", "recovery");
+    let record_context = context("atlas-user", "credential-test", "login-password");
+    let test_secret = b"KEEP-RECOVERY-TEST-DATA-NOT-A-REAL-SECRET";
+
+    let record = encrypt(
+        &tpm_unavailable_master,
+        "master-v1",
+        &record_context,
+        test_secret,
+    )
+    .expect("encrypt test record");
+    let recovery = seal_recovery_key(&tpm_unavailable_master, passphrase, &recovery_context)
+        .expect("seal recovery key");
+
+    // Model TPM unavailability: the original key is no longer available.
+    let recovered_master = open_recovery_key(passphrase, &recovery_context, &recovery)
+        .expect("passphrase recovers master key");
+    let recovered_secret = decrypt(
+        recovered_master.as_slice(),
+        "master-v1",
+        &record_context,
+        &record,
+    )
+    .expect("recovered key opens test record");
+
+    assert_eq!(recovered_secret.as_slice(), test_secret);
+}
+
+#[test]
+fn passphrase_recovery_rejects_wrong_passphrase_context_and_tampering() {
+    let master = [0x72; 32];
+    let passphrase = b"test-only recovery phrase with enough entropy";
+    let recovery_context = context("atlas-user", "master-key-v1", "recovery");
+    let recovery =
+        seal_recovery_key(&master, passphrase, &recovery_context).expect("seal recovery key");
+
+    assert_eq!(
+        open_recovery_key(b"wrong test recovery phrase", &recovery_context, &recovery).err(),
+        Some(VaultError::AuthenticationFailed)
+    );
+    assert_eq!(
+        open_recovery_key(
+            passphrase,
+            &context("other-user", "master-key-v1", "recovery"),
+            &recovery
+        )
+        .err(),
+        Some(VaultError::AuthenticationFailed)
     );
 }
