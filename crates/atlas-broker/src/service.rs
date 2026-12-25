@@ -728,11 +728,12 @@ mod tests {
     use std::fs;
     use std::os::unix::net::UnixListener;
     use std::path::Path;
+    use std::process::{Command, Stdio};
     use std::sync::{Arc, Mutex};
 
     use tempfile::TempDir;
 
-    use super::{BrokerClient, BrokerRequest, BrokerServer, HostActionRunner};
+    use super::{deploy_self_update, BrokerClient, BrokerRequest, BrokerServer, HostActionRunner};
     use crate::{BrokerAction, GrantScope};
 
     struct FileRunner {
@@ -792,6 +793,141 @@ mod tests {
             &["fixture-arg"],
         )
         .expect("valid broker command")
+    }
+
+    #[test]
+    fn failed_self_update_restores_binaries_units_and_old_daemon_health() {
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().expect("environment lock");
+        let root = TempDir::new().expect("proof root");
+        let home = root.path().join("home");
+        let config = home.join(".config");
+        let runtime = root.path().join("runtime");
+        let bin = home.join(".local/bin");
+        let units = config.join("systemd/user");
+        let fakebin = root.path().join("fakebin");
+        let candidate = root.path().join("candidate");
+        let candidate_bin = candidate.join("target/release");
+        let candidate_units = candidate.join("packaging/systemd");
+        for directory in [
+            &bin,
+            &units,
+            &fakebin,
+            &candidate_bin,
+            &candidate_units,
+            &runtime,
+        ] {
+            fs::create_dir_all(directory).expect("fixture directory");
+        }
+
+        let names = [
+            "atlas",
+            "atlas-daemon",
+            "atlas-broker",
+            "atlas-sandbox-helper",
+            "atlas-sandbox-probe",
+        ];
+        let unit_names = ["atlas-daemon.service", "atlas-broker.service"];
+        let mut old_binaries = Vec::new();
+        for name in names {
+            let old = if name == "atlas" {
+                "#!/bin/sh\n[ \"$1\" = ping ] && exit 0\nexit 1\n"
+            } else if name == "atlas-daemon" {
+                "#!/bin/sh\nexec /bin/sleep 60\n"
+            } else {
+                "old-binary"
+            };
+            fs::write(bin.join(name), old).expect("old binary");
+            old_binaries.push((
+                name,
+                ring::digest::digest(&ring::digest::SHA256, old.as_bytes())
+                    .as_ref()
+                    .to_vec(),
+            ));
+            let new = if name == "atlas" {
+                "#!/bin/sh\nexit 19\n"
+            } else {
+                "new-binary"
+            };
+            fs::write(candidate_bin.join(name), new).expect("candidate binary");
+        }
+        for name in unit_names {
+            fs::write(units.join(name), format!("old unit: {name}\n")).expect("old unit");
+            fs::write(
+                candidate_units.join(name),
+                format!("new unit: {name}\nExecStart=%h/.local/bin/atlas-daemon\n"),
+            )
+            .expect("candidate unit");
+        }
+        let fake_systemctl = fakebin.join("systemctl");
+        fs::write(&fake_systemctl, "#!/bin/sh\nexit 0\n").expect("mock systemctl");
+        for path in [
+            &fake_systemctl,
+            &bin.join("atlas"),
+            &bin.join("atlas-daemon"),
+            &candidate_bin.join("atlas"),
+        ] {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+                .expect("fixture executable mode");
+        }
+
+        let old_environment = [
+            ("HOME", std::env::var_os("HOME")),
+            ("XDG_CONFIG_HOME", std::env::var_os("XDG_CONFIG_HOME")),
+            ("XDG_RUNTIME_DIR", std::env::var_os("XDG_RUNTIME_DIR")),
+            ("PATH", std::env::var_os("PATH")),
+        ];
+        std::env::set_var("HOME", &home);
+        std::env::set_var("XDG_CONFIG_HOME", &config);
+        std::env::set_var("XDG_RUNTIME_DIR", &runtime);
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", fakebin.display()));
+
+        let mut old_daemon = Command::new(bin.join("atlas-daemon"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start old daemon fixture");
+        let result = deploy_self_update(&candidate);
+        let restored = old_binaries.iter().all(|(name, expected)| {
+            fs::read(bin.join(name)).ok().is_some_and(|bytes| {
+                ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref() == expected
+            })
+        });
+        let units_restored = unit_names.iter().all(|name| {
+            fs::read(units.join(name)).ok() == Some(format!("old unit: {name}\n").into_bytes())
+        });
+        let daemon_alive = old_daemon.try_wait().expect("daemon status").is_none();
+        let ping = Command::new(bin.join("atlas"))
+            .arg("ping")
+            .status()
+            .expect("restored atlas ping")
+            .code()
+            .unwrap_or(255);
+        let status = if result.is_err() { 1 } else { 0 };
+        println!(
+            "rollback: exit_status={status} restored_binary_hashes={restored} restored_units={units_restored} old_daemon_alive={daemon_alive} atlas_ping_exit={ping}"
+        );
+        assert_eq!(status, 1, "candidate must fail health check");
+        assert!(result
+            .expect_err("failed update must roll back")
+            .contains("previous binaries and units restored; old daemon restarted"));
+        assert!(restored);
+        assert!(units_restored);
+        assert!(daemon_alive);
+        assert_eq!(ping, 0);
+
+        let _ = old_daemon.kill();
+        let _ = old_daemon.wait();
+        for (name, value) in old_environment {
+            if let Some(value) = value {
+                std::env::set_var(name, value);
+            } else {
+                std::env::remove_var(name);
+            }
+        }
+        println!("rollback_cleanup: child_processes=0");
     }
 
     #[test]

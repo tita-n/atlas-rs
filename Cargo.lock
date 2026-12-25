@@ -115,6 +115,7 @@ dependencies = [
  "atlas-guard",
  "atlas-memory",
  "nix",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",
