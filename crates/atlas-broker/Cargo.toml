@@ -10,10 +10,11 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+atlas-guard = { path = "../atlas-guard" }
 atlas-memory = { path = "../atlas-memory" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-
-[dev-dependencies]
+tracing.workspace = true
+nix.workspace = true
 tempfile.workspace = true

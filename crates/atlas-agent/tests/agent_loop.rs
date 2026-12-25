@@ -146,7 +146,16 @@ async fn gathers_context_executes_tool_and_returns_followup_answer() {
 struct ToolRequestNames;
 
 impl ToolRequestNames {
-    const EXPECTED: [&'static str; 6] = ["shell", "read", "write", "edit", "search", "system_info"];
+    const EXPECTED: [&'static str; 8] = [
+        "shell",
+        "read",
+        "write",
+        "edit",
+        "search",
+        "system_info",
+        "host_action",
+        "detect_external_agents",
+    ];
 }
 
 #[tokio::test]

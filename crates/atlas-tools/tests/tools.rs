@@ -8,7 +8,16 @@ use atlas_tools::{ToolError, ToolExecutor, ToolLimits, ToolRequest};
 fn exposes_and_executes_the_phase_four_tool_surface() {
     assert_eq!(
         ToolRequest::names(),
-        ["shell", "read", "write", "edit", "search", "system_info"]
+        [
+            "shell",
+            "read",
+            "write",
+            "edit",
+            "search",
+            "system_info",
+            "host_action",
+            "detect_external_agents"
+        ]
     );
 
     let root = tempfile::tempdir().expect("workspace");

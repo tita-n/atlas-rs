@@ -10,7 +10,9 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+atlas-broker = { path = "../atlas-broker" }
 atlas-sandbox = { path = "../atlas-sandbox" }
+serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

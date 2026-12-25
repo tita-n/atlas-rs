@@ -65,14 +65,27 @@ impl Database {
     /// Appends a typed audit event. Dry-run returns `false` and performs no
     /// database write; recorded events are protected by schema triggers.
     pub fn append_audit(&self, event: &AuditEvent, mode: AuditMode) -> Result<bool, MemoryError> {
+        self.append_audit_as("atlas-guard", event, mode)
+    }
+
+    /// Appends an event under a fixed, validated subsystem actor.
+    pub fn append_audit_as(
+        &self,
+        actor: &str,
+        event: &AuditEvent,
+        mode: AuditMode,
+    ) -> Result<bool, MemoryError> {
         if mode == AuditMode::DryRun {
             return Ok(false);
+        }
+        if actor.trim().is_empty() || actor.chars().any(char::is_control) {
+            return Err(MemoryError::InvalidAuditEvent);
         }
         let payload =
             serde_json::to_string(&event.payload).map_err(|_| MemoryError::InvalidAuditEvent)?;
         self.conn.execute(
-            "INSERT INTO audit (event_type, actor, payload) VALUES (?1, 'atlas-guard', ?2)",
-            params![event.event_type, payload],
+            "INSERT INTO audit (event_type, actor, payload) VALUES (?1, ?2, ?3)",
+            params![event.event_type, actor, payload],
         )?;
         Ok(true)
     }

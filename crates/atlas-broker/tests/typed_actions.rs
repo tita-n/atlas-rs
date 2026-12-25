@@ -14,7 +14,7 @@ fn temp_dir(prefix: &str) -> TempDir {
 }
 
 #[test]
-fn exposes_only_the_five_typed_actions() {
+fn exposes_only_the_typed_action_kinds() {
     assert_eq!(
         Broker::action_kinds(),
         &[
@@ -23,6 +23,8 @@ fn exposes_only_the_five_typed_actions() {
             BrokerActionKind::AllowNetworkToHost,
             BrokerActionKind::AddFolder,
             BrokerActionKind::RunAsRoot,
+            BrokerActionKind::LaunchExternalAgent,
+            BrokerActionKind::ApplySelfUpdate,
         ]
     );
 
@@ -68,6 +70,49 @@ fn exposes_only_the_five_typed_actions() {
         Broker::prepare_json("not json"),
         Err(BrokerError::MalformedRequest { .. })
     ));
+}
+
+#[test]
+fn external_agent_launch_is_user_scoped_and_uses_an_exact_program_argv() {
+    let root = temp_dir("atlas-broker-agent-");
+    let agent = root.path().join("opencode");
+    fs::write(&agent, "#!/bin/sh\nexit 0\n").expect("agent fixture");
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o700)).expect("executable mode");
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).expect("workspace");
+
+    let action = BrokerAction::launch_external_agent(
+        agent.to_str().expect("agent path"),
+        &["--non-interactive", "inspect this workspace"],
+        workspace.to_str().expect("workspace path"),
+    )
+    .expect("recognized agent launch");
+    let prepared = Broker::prepare(&action).expect("prepared agent launch");
+    assert_eq!(prepared.kind(), BrokerActionKind::LaunchExternalAgent);
+    assert!(!prepared.requires_root());
+    assert!(prepared
+        .command_display()
+        .expect("full launch display")
+        .contains("'inspect this workspace'"));
+    assert!(matches!(
+        prepared.effect(),
+        BrokerEffect::UserCommand {
+            args,
+            working_directory,
+            ..
+        } if args.len() == 2 && working_directory == &workspace.canonicalize().expect("canonical workspace")
+    ));
+
+    let unrecognized = root.path().join("arbitrary");
+    fs::write(&unrecognized, "#!/bin/sh\nexit 0\n").expect("other executable");
+    fs::set_permissions(&unrecognized, fs::Permissions::from_mode(0o700))
+        .expect("other executable mode");
+    assert!(BrokerAction::launch_external_agent(
+        unrecognized.to_str().expect("path"),
+        &[],
+        workspace.to_str().expect("workspace")
+    )
+    .is_err());
 }
 
 #[test]

@@ -90,6 +90,23 @@ impl AuditStore {
         Ok(self.database.append_audit(&event, mode.into())?)
     }
 
+    /// Records the broker's actual authorization and host-action outcome.
+    ///
+    /// Callers must pass the route and outcome returned by broker execution;
+    /// this method deliberately does not infer approval from a UI request.
+    pub fn record_broker_action(
+        &self,
+        action: &str,
+        approval_route: &str,
+        outcome: &str,
+        mode: AuditRunMode,
+    ) -> Result<bool, AuditError> {
+        let event = AuditEvent::approval("broker_host_action", action, approval_route, outcome)?;
+        Ok(self
+            .database
+            .append_audit_as("atlas-broker", &event, mode.into())?)
+    }
+
     pub fn events(&self) -> Result<Vec<AuditRow>, AuditError> {
         Ok(self.database.audit_events()?)
     }

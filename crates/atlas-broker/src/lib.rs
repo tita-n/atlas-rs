@@ -17,8 +17,10 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod service;
 mod store;
 
+pub use service::{BrokerClient, BrokerRequest, BrokerResponse, BrokerServer, HostActionRunner};
 pub use store::{ApprovalStatus, BrokerStore, Grant, GrantScope, RootApproval, RootAuthorization};
 
 /// Fixed executable used for package installation.
@@ -33,6 +35,7 @@ const MAX_PATH_LEN: usize = 4096;
 const MAX_ROOT_ARGS: usize = 128;
 const MAX_ROOT_ARG_LEN: usize = 4096;
 const MAX_ROOT_TOTAL_ARG_BYTES: usize = 65_536;
+const ALLOWED_EXTERNAL_AGENTS: &[&str] = &["claude", "opencode", "codex"];
 
 const ALL_ACTIONS: &[BrokerActionKind] = &[
     BrokerActionKind::InstallPackage,
@@ -40,6 +43,8 @@ const ALL_ACTIONS: &[BrokerActionKind] = &[
     BrokerActionKind::AllowNetworkToHost,
     BrokerActionKind::AddFolder,
     BrokerActionKind::RunAsRoot,
+    BrokerActionKind::LaunchExternalAgent,
+    BrokerActionKind::ApplySelfUpdate,
 ];
 
 const NON_SERVICE_SUFFIXES: &[&str] = &[
@@ -71,6 +76,8 @@ pub enum BrokerActionKind {
     AllowNetworkToHost,
     AddFolder,
     RunAsRoot,
+    LaunchExternalAgent,
+    ApplySelfUpdate,
 }
 
 impl BrokerActionKind {
@@ -81,6 +88,8 @@ impl BrokerActionKind {
             Self::AllowNetworkToHost => "allow_network_to_host",
             Self::AddFolder => "add_folder",
             Self::RunAsRoot => "run_as_root",
+            Self::LaunchExternalAgent => "launch_external_agent",
+            Self::ApplySelfUpdate => "apply_self_update",
         }
     }
 }
@@ -93,11 +102,31 @@ impl BrokerActionKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BrokerAction {
-    InstallPackage { package: String },
-    EnableService { service: String },
-    AllowNetworkToHost { host: String, port: u16 },
-    AddFolder { path: String },
-    RunAsRoot { program: String, args: Vec<String> },
+    InstallPackage {
+        package: String,
+    },
+    EnableService {
+        service: String,
+    },
+    AllowNetworkToHost {
+        host: String,
+        port: u16,
+    },
+    AddFolder {
+        path: String,
+    },
+    RunAsRoot {
+        program: String,
+        args: Vec<String>,
+    },
+    LaunchExternalAgent {
+        program: String,
+        args: Vec<String>,
+        workspace: String,
+    },
+    ApplySelfUpdate {
+        candidate_root: String,
+    },
 }
 
 impl BrokerAction {
@@ -136,6 +165,31 @@ impl BrokerAction {
         })
     }
 
+    /// Constructs a user-level launch of one recognized external coding agent.
+    /// The broker still requires an exact scoped grant before it can run.
+    pub fn launch_external_agent(
+        program: &str,
+        args: &[&str],
+        workspace: &str,
+    ) -> Result<Self, BrokerError> {
+        let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let canonical_program = validate_external_agent(program)?;
+        let canonical_workspace = resolve_agent_workspace(workspace)?;
+        validate_root_args(&args)?;
+        Ok(Self::LaunchExternalAgent {
+            program: canonical_program.to_string_lossy().into_owned(),
+            args,
+            workspace: canonical_workspace.to_string_lossy().into_owned(),
+        })
+    }
+
+    pub fn apply_self_update(candidate_root: &str) -> Result<Self, BrokerError> {
+        let candidate_root = validate_update_candidate(candidate_root)?;
+        Ok(Self::ApplySelfUpdate {
+            candidate_root: candidate_root.to_string_lossy().into_owned(),
+        })
+    }
+
     pub fn kind(&self) -> BrokerActionKind {
         match self {
             Self::InstallPackage { .. } => BrokerActionKind::InstallPackage,
@@ -143,6 +197,8 @@ impl BrokerAction {
             Self::AllowNetworkToHost { .. } => BrokerActionKind::AllowNetworkToHost,
             Self::AddFolder { .. } => BrokerActionKind::AddFolder,
             Self::RunAsRoot { .. } => BrokerActionKind::RunAsRoot,
+            Self::LaunchExternalAgent { .. } => BrokerActionKind::LaunchExternalAgent,
+            Self::ApplySelfUpdate { .. } => BrokerActionKind::ApplySelfUpdate,
         }
     }
 
@@ -167,6 +223,18 @@ impl BrokerAction {
                 validate_root_program(program)?;
                 validate_root_args(args)
             }
+            Self::LaunchExternalAgent {
+                program,
+                args,
+                workspace,
+            } => {
+                validate_external_agent(program)?;
+                validate_root_args(args)?;
+                resolve_agent_workspace(workspace).map(|_| ())
+            }
+            Self::ApplySelfUpdate { candidate_root } => {
+                validate_update_candidate(candidate_root).map(|_| ())
+            }
         }
     }
 }
@@ -187,9 +255,25 @@ impl FromStr for BrokerAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "effect", rename_all = "snake_case")]
 pub enum BrokerEffect {
-    PrivilegedCommand { program: String, args: Vec<String> },
-    SandboxNetworkGrant { host: String, port: u16 },
-    SandboxFolderGrant { path: PathBuf },
+    PrivilegedCommand {
+        program: String,
+        args: Vec<String>,
+    },
+    SandboxNetworkGrant {
+        host: String,
+        port: u16,
+    },
+    SandboxFolderGrant {
+        path: PathBuf,
+    },
+    UserCommand {
+        program: String,
+        args: Vec<String>,
+        working_directory: PathBuf,
+    },
+    SelfUpdate {
+        candidate_root: PathBuf,
+    },
 }
 
 impl BrokerEffect {
@@ -197,6 +281,8 @@ impl BrokerEffect {
         match self {
             Self::PrivilegedCommand { program, .. } => Some(program),
             Self::SandboxNetworkGrant { .. } | Self::SandboxFolderGrant { .. } => None,
+            Self::UserCommand { program, .. } => Some(program),
+            Self::SelfUpdate { .. } => None,
         }
     }
 
@@ -204,6 +290,8 @@ impl BrokerEffect {
         match self {
             Self::PrivilegedCommand { args, .. } => Some(args),
             Self::SandboxNetworkGrant { .. } | Self::SandboxFolderGrant { .. } => None,
+            Self::UserCommand { args, .. } => Some(args),
+            Self::SelfUpdate { .. } => None,
         }
     }
 
@@ -252,6 +340,26 @@ impl PreparedAction {
             BrokerEffect::SandboxNetworkGrant { .. } | BrokerEffect::SandboxFolderGrant { .. } => {
                 None
             }
+            BrokerEffect::UserCommand {
+                program,
+                args,
+                working_directory,
+            } => {
+                let mut rendered = format!(
+                    "cd -- {} && {}",
+                    shell_quote(&working_directory.display().to_string()),
+                    shell_quote(program)
+                );
+                for arg in args {
+                    rendered.push(' ');
+                    rendered.push_str(&shell_quote(arg));
+                }
+                Some(rendered)
+            }
+            BrokerEffect::SelfUpdate { candidate_root } => Some(format!(
+                "atlas self-update from {}",
+                shell_quote(&candidate_root.display().to_string())
+            )),
         }
     }
 }
@@ -350,6 +458,39 @@ impl Broker {
                         program: program.clone(),
                         args: args.clone(),
                     },
+                })
+            }
+            BrokerAction::LaunchExternalAgent {
+                program,
+                args,
+                workspace,
+            } => {
+                let program = validate_external_agent(program)?;
+                let workspace = resolve_agent_workspace(workspace)?;
+                validate_root_args(args)?;
+                Ok(PreparedAction {
+                    kind: BrokerActionKind::LaunchExternalAgent,
+                    explanation: format!(
+                        "Launch the approved external coding agent '{}' in workspace '{}'.",
+                        program.display(),
+                        workspace.display()
+                    ),
+                    effect: BrokerEffect::UserCommand {
+                        program: program.to_string_lossy().into_owned(),
+                        args: args.clone(),
+                        working_directory: workspace,
+                    },
+                })
+            }
+            BrokerAction::ApplySelfUpdate { candidate_root } => {
+                let candidate_root = validate_update_candidate(candidate_root)?;
+                Ok(PreparedAction {
+                    kind: BrokerActionKind::ApplySelfUpdate,
+                    explanation: format!(
+                        "Install and health-check this staged Atlas build; restore the prior binaries and service unit if it fails: {}",
+                        candidate_root.display()
+                    ),
+                    effect: BrokerEffect::SelfUpdate { candidate_root },
                 })
             }
         }
@@ -671,6 +812,106 @@ fn validate_root_program(program: &str) -> Result<(), BrokerError> {
         return Err(invalid_root("program is not executable"));
     }
     Ok(())
+}
+
+fn validate_external_agent(program: &str) -> Result<PathBuf, BrokerError> {
+    validate_root_program(program)?;
+    let path = Path::new(program);
+    let canonical = fs::canonicalize(path)
+        .map_err(|error| invalid_root(format!("agent executable cannot be resolved: {error}")))?;
+    let name = canonical
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| invalid_root("agent executable has no UTF-8 filename"))?;
+    if !ALLOWED_EXTERNAL_AGENTS.contains(&name) {
+        return Err(invalid_root(
+            "external agent must be claude, opencode, or codex",
+        ));
+    }
+    let metadata = fs::metadata(&canonical)
+        .map_err(|error| invalid_root(format!("agent executable cannot be inspected: {error}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let owner = metadata.uid();
+        let current = nix::unistd::Uid::current().as_raw();
+        if owner != 0 && owner != current {
+            return Err(invalid_root(
+                "agent executable must be owned by root or the current user",
+            ));
+        }
+        if metadata.permissions().mode() & 0o022 != 0 {
+            return Err(invalid_root(
+                "agent executable must not be group- or world-writable",
+            ));
+        }
+    }
+    Ok(canonical)
+}
+
+fn resolve_agent_workspace(workspace: &str) -> Result<PathBuf, BrokerError> {
+    if workspace.is_empty()
+        || workspace.len() > MAX_PATH_LEN
+        || workspace.contains('\0')
+        || workspace.chars().any(char::is_control)
+        || has_dot_component(workspace)
+    {
+        return Err(invalid_root("agent workspace path is invalid"));
+    }
+    let path = Path::new(workspace);
+    if !path.is_absolute() {
+        return Err(invalid_root("agent workspace must be absolute"));
+    }
+    let canonical = fs::canonicalize(path)
+        .map_err(|error| invalid_root(format!("agent workspace cannot be resolved: {error}")))?;
+    if !canonical.is_dir() || canonical == Path::new("/") {
+        return Err(invalid_root("agent workspace must be a non-root directory"));
+    }
+    Ok(canonical)
+}
+
+fn validate_update_candidate(candidate_root: &str) -> Result<PathBuf, BrokerError> {
+    if candidate_root.is_empty()
+        || candidate_root.len() > MAX_PATH_LEN
+        || candidate_root.contains('\0')
+        || candidate_root.chars().any(char::is_control)
+        || !Path::new(candidate_root).is_absolute()
+    {
+        return Err(invalid_root("self-update candidate path is invalid"));
+    }
+    let root = fs::canonicalize(candidate_root).map_err(|error| {
+        invalid_root(format!("self-update candidate cannot be resolved: {error}"))
+    })?;
+    if !root.is_dir() || root == Path::new("/") {
+        return Err(invalid_root("self-update candidate is not a directory"));
+    }
+    for relative in [
+        "target/release/atlas",
+        "target/release/atlas-daemon",
+        "target/release/atlas-broker",
+        "target/release/atlas-sandbox-helper",
+        "target/release/atlas-sandbox-probe",
+        "packaging/systemd/atlas-daemon.service",
+        "packaging/systemd/atlas-broker.service",
+    ] {
+        let path = root.join(relative);
+        let metadata = fs::symlink_metadata(&path).map_err(|error| {
+            invalid_root(format!(
+                "self-update candidate is missing {relative}: {error}"
+            ))
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(invalid_root(format!(
+                "self-update candidate file is not a regular file: {relative}"
+            )));
+        }
+        if relative.starts_with("target/release/") && metadata.permissions().mode() & 0o111 == 0 {
+            return Err(invalid_root(format!(
+                "self-update candidate binary is not executable: {relative}"
+            )));
+        }
+    }
+    Ok(root)
 }
 
 fn validate_root_args(args: &[String]) -> Result<(), BrokerError> {

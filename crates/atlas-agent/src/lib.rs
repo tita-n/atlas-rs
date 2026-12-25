@@ -391,6 +391,11 @@ fn request_from_call(call: &ToolCall) -> Result<ToolRequest, AgentError> {
             query: string("query")?.to_owned(),
         }),
         "system_info" => Ok(ToolRequest::SystemInfo),
+        "host_action" => Ok(ToolRequest::HostAction {
+            action_json: string("action_json")?.to_owned(),
+            scope: string("scope")?.to_owned(),
+        }),
+        "detect_external_agents" => Ok(ToolRequest::DetectExternalAgents),
         _ => Err(invalid("unknown tool name")),
     }
 }
@@ -449,6 +454,22 @@ fn tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "system_info".to_owned(),
             description: "Report OS, CPU, memory, and disk information.".to_owned(),
+            parameters: schema(&[], serde_json::json!({})),
+        },
+        ToolDefinition {
+            name: "host_action".to_owned(),
+            description: "Request a typed host action through the separate Atlas broker. The broker enforces grants or one-time approval; never use shell for host changes. If the broker is unavailable or denies the request, report that without trying a workaround.".to_owned(),
+            parameters: schema(
+                &["action_json", "scope"],
+                serde_json::json!({
+                    "action_json":{"type":"string","description":"Strict JSON object for one typed broker action; not shell text."},
+                    "scope":{"type":"string","description":"Previously approved grant scope, normally workspace."}
+                }),
+            ),
+        },
+        ToolDefinition {
+            name: "detect_external_agents".to_owned(),
+            description: "Ask the separate broker to detect installed Claude Code, OpenCode, and Codex executables on the host. Does not launch anything.".to_owned(),
             parameters: schema(&[], serde_json::json!({})),
         },
     ]

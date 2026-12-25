@@ -5,6 +5,7 @@ use std::path::Path;
 use std::str::FromStr;
 
 use atlas_memory::{ApprovalRow, Database, GrantRow, MemoryError};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     normalize_host, normalize_service, resolve_folder, validate_port, Broker, BrokerAction,
@@ -15,8 +16,19 @@ const MAX_SCOPE_LEN: usize = 128;
 const MAX_REVOKE_REASON_LEN: usize = 1024;
 
 /// A validated namespace for grants, such as `workspace` or `task/42`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
 pub struct GrantScope(String);
+
+impl<'de> Deserialize<'de> for GrantScope {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::new(&value).map_err(serde::de::Error::custom)
+    }
+}
 
 impl GrantScope {
     pub fn new(value: &str) -> Result<Self, BrokerError> {
@@ -75,7 +87,8 @@ fn invalid_scope(reason: impl Into<String>) -> BrokerError {
 }
 
 /// Status of a free-form root approval row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ApprovalStatus {
     Pending,
     Approved,
@@ -114,7 +127,7 @@ impl fmt::Display for ApprovalStatus {
 }
 
 /// A persisted grant for one canonical typed action in one scope.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
     pub id: i64,
     pub scope: GrantScope,
@@ -132,7 +145,7 @@ impl Grant {
 
 /// A free-form root command shown for approval. One approved row authorizes
 /// exactly one invocation of this exact command.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootApproval {
     pub id: i64,
     pub action: BrokerAction,
@@ -144,7 +157,7 @@ pub struct RootApproval {
 }
 
 /// A one-time authorization consumed for a specific root invocation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootAuthorization {
     pub approval_id: i64,
     pub action: BrokerAction,
@@ -391,13 +404,40 @@ fn canonical_grant_action(action: &BrokerAction) -> Result<(BrokerAction, String
                 kind: action.kind(),
             })
         }
+        BrokerAction::LaunchExternalAgent {
+            program,
+            args,
+            workspace,
+        } => BrokerAction::LaunchExternalAgent {
+            program: std::fs::canonicalize(program)
+                .map_err(|error| {
+                    invalid_scope(format!("agent path could not be resolved: {error}"))
+                })?
+                .to_string_lossy()
+                .into_owned(),
+            args: args.clone(),
+            workspace: std::fs::canonicalize(workspace)
+                .map_err(|error| {
+                    invalid_scope(format!("workspace could not be resolved: {error}"))
+                })?
+                .to_string_lossy()
+                .into_owned(),
+        },
+        BrokerAction::ApplySelfUpdate { .. } => {
+            return Err(BrokerError::GrantNotAllowed {
+                kind: action.kind(),
+            })
+        }
     };
     let encoded = encode_action(&canonical)?;
     Ok((canonical, encoded))
 }
 
 fn root_action_details(action: &BrokerAction) -> Result<(String, String), BrokerError> {
-    if action.kind() != BrokerActionKind::RunAsRoot {
+    if !matches!(
+        action.kind(),
+        BrokerActionKind::RunAsRoot | BrokerActionKind::ApplySelfUpdate
+    ) {
         return Err(BrokerError::NotRootAction {
             kind: action.kind(),
         });

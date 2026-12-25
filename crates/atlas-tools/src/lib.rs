@@ -9,6 +9,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use atlas_broker::{BrokerAction, BrokerClient, BrokerRequest, GrantScope};
 use atlas_sandbox::{BoundedOutput, ReadOnlyCommand, SandboxCommand, SandboxSpec, SandboxStart};
 use thiserror::Error;
 
@@ -34,11 +35,27 @@ pub enum ToolRequest {
         query: String,
     },
     SystemInfo,
+    /// Submit a typed host action to the separate broker process. Never falls
+    /// back to local process execution when the broker is unavailable.
+    HostAction {
+        action_json: String,
+        scope: String,
+    },
+    DetectExternalAgents,
 }
 
 impl ToolRequest {
     pub const fn names() -> &'static [&'static str] {
-        &["shell", "read", "write", "edit", "search", "system_info"]
+        &[
+            "shell",
+            "read",
+            "write",
+            "edit",
+            "search",
+            "system_info",
+            "host_action",
+            "detect_external_agents",
+        ]
     }
 }
 
@@ -95,6 +112,8 @@ pub enum ToolError {
         #[source]
         source: std::io::Error,
     },
+    #[error("broker is unavailable or rejected the request: {0}")]
+    Broker(String),
 }
 
 pub struct ToolExecutor {
@@ -155,6 +174,10 @@ impl ToolExecutor {
             ToolRequest::Edit { path, old, new } => self.edit(&path, &old, &new),
             ToolRequest::Search { path, query } => self.search(&path, &query),
             ToolRequest::SystemInfo => self.system_info(),
+            ToolRequest::HostAction { action_json, scope } => {
+                self.host_action(&action_json, &scope)
+            }
+            ToolRequest::DetectExternalAgents => self.detect_external_agents(),
         }?;
         if started.elapsed() > self.limits.shell_timeout {
             return Err(ToolError::TimedOut {
@@ -165,6 +188,58 @@ impl ToolExecutor {
         output.text = text;
         output.truncated |= truncated;
         Ok(output)
+    }
+
+    fn host_action(&self, action_json: &str, scope: &str) -> Result<ToolOutput, ToolError> {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .ok_or_else(|| ToolError::Broker("XDG_RUNTIME_DIR is unset".to_owned()))?;
+        let socket = PathBuf::from(runtime).join("atlas/broker.sock");
+        let action: BrokerAction = serde_json::from_str(action_json)
+            .map_err(|error| ToolError::Broker(format!("invalid typed action: {error}")))?;
+        let scope = GrantScope::new(scope)
+            .map_err(|error| ToolError::Broker(format!("invalid grant scope: {error}")))?;
+        let response = BrokerClient::new(socket)
+            .request(&BrokerRequest::Execute { scope, action })
+            .map_err(|error| ToolError::Broker(error.to_string()))?;
+        if !response.ok {
+            return Err(ToolError::Broker(
+                response
+                    .error
+                    .unwrap_or_else(|| "broker denied action".to_owned()),
+            ));
+        }
+        Ok(ToolOutput {
+            text: response
+                .result
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            contained: false,
+            truncated: false,
+        })
+    }
+
+    fn detect_external_agents(&self) -> Result<ToolOutput, ToolError> {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .ok_or_else(|| ToolError::Broker("XDG_RUNTIME_DIR is unset".to_owned()))?;
+        let socket = PathBuf::from(runtime).join("atlas/broker.sock");
+        let response = BrokerClient::new(socket)
+            .request(&BrokerRequest::DetectExternalAgents)
+            .map_err(|error| ToolError::Broker(error.to_string()))?;
+        if !response.ok {
+            return Err(ToolError::Broker(
+                response
+                    .error
+                    .unwrap_or_else(|| "broker detection failed".to_owned()),
+            ));
+        }
+        Ok(ToolOutput {
+            text: response
+                .result
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            contained: false,
+            truncated: false,
+        })
     }
 
     fn shell(&self, command: &str) -> Result<ToolOutput, ToolError> {
