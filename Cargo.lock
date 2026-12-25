@@ -112,11 +112,14 @@ dependencies = [
 name = "atlas-broker"
 version = "0.1.0"
 dependencies = [
+ "atlas-guard",
  "atlas-memory",
+ "nix",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -188,6 +191,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "atlas-keep"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "serde_json",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "atlas-llm"
 version = "0.1.0"
 dependencies = [
@@ -232,7 +245,9 @@ dependencies = [
 name = "atlas-tools"
 version = "0.1.0"
 dependencies = [
+ "atlas-broker",
  "atlas-sandbox",
+ "serde_json",
  "tempfile",
  "thiserror",
 ]

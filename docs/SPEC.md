@@ -120,5 +120,52 @@ Proof: a scripted integration test per feature.
 Monthly spending cap and warnings; `atlas doctor`; signed or checksummed releases; one-command install and npm wrapper with prebuilt binaries; safe update with rollback; uninstall; README and user guide; licence MIT or Apache-2.0.
 Proof: clean Fedora VM, install, onboard, wake, finish a multi-step task by voice, hear the answer, no keyboard.
 
+### Keep: Atlas's encrypted vault (mandatory before browser login or payment)
+
+#### Rule above all
+Everything is encrypted at rest. The model running Atlas never receives a secret value: not in prompts, tool results, page text, screenshots, clipboard, logs, memory or errors. It gets references ("github login", "card ending 4417") and asks for actions. This must hold even if the model is fully hijacked.
+
+#### Nod study
+Study `github.com/n8n-io/nod` (Apache-2.0; preserve notices if code is copied). Read docs pages `trust/vault`, `trust/security-model`, `trust/payments`, `trust/outcomes`, `trust/untrusted-content`; source `src/server/{vault-crypto,vault-use,vault-access,vault,trust,approvals,authenticator,network}.ts`; `src/providers/agent-browser/{devtools,index,credentials,network}.ts`; and their tests. Record each mechanism, attack stopped, gap, and Keep adaptation in `docs/keep-study.md`. Specifically read `index.ts`, `vault.ts`, `trust.ts`, and `network.ts`; previous notes did not inspect those files.
+
+#### Mechanisms
+- AES-256-GCM, random 12-byte nonce, associated data binding each value to owner, record and purpose.
+- Fail closed: verify the key against existing data before use or write; a wrong key never overwrites.
+- One use: claim an operation id before touching the browser. States: `running`, `submitted`, `uncertain`, `not_entered`. After a crash, `running` becomes `uncertain`. Never auto-retry a login or payment that may have reached the site.
+- Approval binds exact origin, item and action to one task.
+- Exact origin match (scheme, host, port; only root/`www` equivalence on known public suffixes), checked against the real frame of each field.
+- Private entry is one step the model cannot observe or interrupt: verify all fields exist first, run checks in an isolated JS world, cover every frame and shadow root, re-check if the document changes, and confirm focus stays on the intended field while typing.
+- After filling, mask known values. If the model ran page script, require reload before entry. After filling, keep model scripts off until navigation; after failed entry, keep the page unreadable.
+- Stop cancels entry. Every use, denial, question and reveal is logged.
+
+#### Stronger than Nod
+| Nod (per its docs or code) | Keep |
+|---|---|
+| Server process holds keys and plaintext; no isolated key service or hardware key | Separate Keep daemon under its own Linux user; agent process never holds plaintext or keys |
+| Linux source install keeps master key in a private file | Key sealed by TPM2 and/or unlocked by passphrase (Argon2id); auto-lock on idle, suspend and screen lock |
+| One key encrypts values directly; ciphertext has no version field | Envelope encryption: per-item data keys, version and key id in header, rotation |
+| Browser debugging over a local WebSocket | Use debugging pipe, no listening port; browser owned by Keep's user, outside the sandbox |
+| Masking replaces exact known values only | While secrets are on screen, give the model no page text or screenshots; scan encoded and separated forms as a second layer |
+| Once signed in, Vault does not review each click | Fixed code rules on outgoing requests and sensitive controls: pay, send, delete, change password, email or 2FA need fresh approval |
+| Action checker is a model and can be wrong | Code rules decide; a model may only add caution |
+| Computer-use window pictures are not redacted except around password fields | Desktop tools and screen capture cannot see Keep's browser or prompts |
+
+#### Design
+- Holds logins, TOTP seeds, passkeys where possible, cards, identity details, API and SSH keys, browser sessions and cookies, and sudo password.
+- Typed requests only: `list_refs`, `fill_login`, `fill_otp`, `fill_card`, `ssh_sign`, `run_with_secret` (fixed allowlisted program, scrubbed output), and `open_session`. There is no `get_secret`.
+- Authenticate callers on the socket using peer credentials; a stolen request cannot widen what was approved.
+- Model browser interface: navigate, read visible text, click, type non-secret text. No script, devtools, cookie, storage or password-value access.
+- Add secrets only through Keep's own masked prompt; never voice or chat; never spoken. CSV import deletes or warns about the plaintext file.
+- Payments: always ask at every autonomy level; show merchant, real domain, amount, card; CVV typed each time and never stored; spending limits; stop switch.
+- Email and SMS codes and reset links are secrets: hide them from the model, hide the message if unsure.
+- Voice alone never unlocks or approves.
+- Encrypted backup and a recovery phrase. Disable core dumps, lock and zero secret memory using maintained crates.
+- Audit item name, action, origin, approval route and outcome. Never values.
+
+#### Proof
+In a throwaway VM with fake secrets containing unique markers, test injected page instructions, lookalike domains, hostile iframes and shadow DOM, redirect mid-fill, page echoing the secret (plain, base64, split), script and cookie attempts, screenshot and clipboard capture, shell reading Keep files, memory, socket and browser, crash during payment, wrong key, and forged socket requests. Search every model request, log, database, audit, memory, crash and temp file for every marker. One hit fails.
+
+Keep cannot stop root compromise, keyloggers, a website misusing what it receives, or a session used within its approval.
+
 ## 3. Report after each phase
 List each requirement ID as done, partial or missing, with command and output. State what only my real voice and microphone can confirm. Then continue to the next phase without waiting. Follow this specification. Start with section 0.1, rule 1, then Phase 1.

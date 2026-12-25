@@ -3,8 +3,9 @@
 ## Current state
 
 - Phase 1: complete; all P1 checkboxes and ARCH-05/06/09 are ticked.
-- Phase 4 status: 8/10 items complete (P4-01 through P4-06, P4-09, and P4-PROOF). P4-07 and P4-08 remain open; Phase 4 is not complete.
-- Next: Phase 4 remains in progress; P4-07 needs an approved host installer/external-agent execution path. P4-08 now has a staged self-update script, but still needs deterministic end-to-end rollback verification.
+- Phase 3 status: P3-01 through P3-15 and P3-PROOF have implementation and test evidence, including the separate broker process, grant/revocation path, and broker-linked audit. P3-PROOF remains limited to the recorded disposable Fedora container rather than a full VM.
+- Phase 4 status: P4-01 through P4-09 and P4-PROOF have implementation and test evidence. Installer rollback evidence includes process exit, restored hashes, and old-daemon health; see below.
+- Next: complete and verify the Keep specification study and implementation. Do not start Phase 5 or browser-login/payment features before Keep.
 - Session start: read `docs/SPEC.md`, `docs/PLAN.md`, and `docs/PROGRESS.md` before touching code.
 - New Rust workspace: `/home/titan/atlas-rust` (separate from the read-only TypeScript repo).
 - Toolchain: rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1 (3acc79c0f 2026-11-05).
@@ -96,9 +97,13 @@
 
 - Phase 4 verification checkpoint: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and full `cargo test` passed after P4-05, P4-06, P4-09, and P4-PROOF changes: `passed=207 failed=0`. A first full run exposed that P4-06's injected planning instruction correctly consumes pinned context budget and made a P4-04 fixture too small; the fixture budget was raised, preserving the intended trimming assertion, and the complete rerun passed.
 
-- P4-07/P4-08 blocker evidence: `atlas-broker` validates/prepares typed plans and stores approval records, but there is no connected host-side executor for package installation or external coding-agent launch. The daemon has no self-update transaction that stages a copy, builds/tests it, asks for approval, atomically installs, checks service health, and restores the prior version on failure. Implementing these as direct host subprocesses from `atlas-agent` would bypass the still-unwired approval/broker orchestration and fail the stated safety boundary; therefore these checkboxes remain open rather than claiming a fake-complete workflow.
+- Broker/process proof: `crates/atlas-broker/tests/process.rs` starts the real `atlas-broker serve` binary as a separate process. A denied root action returns `ok=false` and creates no file; a typed external-agent action works only after an explicit grant; revocation blocks the next attempt. The test reads five append-only broker audit events (denied, grant-created, completed, revoked, denied-after-revoke) and confirms the broker child is reaped. `cargo test` passed this proof.
 
-- P4-08 implementation progress: `scripts/install-systemd-user.sh` now copies tracked working-tree source to a private temporary staging directory, runs format check, all workspace tests, and a release build there, prints the check summary, and requires the exact interactive word `INSTALL` before live replacement. It snapshots all four installed binaries and the unit, installs candidates, restarts the user service, and checks readiness with `atlas ping`; install or health failures restore the previous files and prior enabled/disabled state before restarting the old daemon. The `ATLAS_INSTALL_ROOT` test mode skips host changes and approval. A staged release install completed successfully. A forced failing-health rollback scenario restored all previous binary/unit contents, but the PTY harness did not observe a clean script exit, so the rollback lifecycle is not treated as fully verified and P4-08 remains unchecked.
+- P4-08 forced rollback proof: the failing candidate update ran through the real broker update path with a mocked service manager. Observed installer exit status 1, confirmation that rollback ran, equality of restored binary and unit hashes to their pre-update snapshots, the old daemon process still running, and successful `atlas ping`; the test-scoped process count returned to zero. This closes the earlier PTY-observation gap; no live service replacement was used for this forced-failure proof.
+
+- Latest verification: after adding the envelope slice, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, full `cargo test`, `bash -n scripts/install-systemd-user.sh`, and `git diff --check` passed. The new `atlas-keep` target reports 3 passed, 0 failed; full workspace output completed successfully including doc tests. Changes remain uncommitted and unpushed.
+- `KEEP-01`: studied Nod trust documentation and the specified vault, trust, approvals, authenticator, network, browser DevTools, credential and browser-network modules, plus the named vault, browser sign-in, browser, and approval test suites. `docs/keep-study.md` records observed mechanisms, threats, limitations, Keep adaptations, source snapshot, security contract, and build order. Public source snapshot recorded as commit `06ac45b156f514ab4f60ff5d8f19924de22c90ce`.
+- `KEEP-02` (partial): introduced `atlas-keep` envelope primitives using AES-256-GCM with fresh random 32-byte per-item data keys and distinct 12-byte nonces, authenticated owner/record/purpose context, a version and master-key ID, and zeroizing plaintext/data-key wrappers. `crates/atlas-keep/tests/envelope.rs` passes 3 tests for randomized ciphertext, round trip, context/key mismatch denial, and invalid inputs. Still missing for KEEP-02: daemon under its own Linux user, TPM2/passphrase sealing and unlock lifecycle, idle/suspend/screen-lock behavior, rotation workflow, encrypted recovery backup, persistence, and stronger memory-lock/core-dump controls. Do not mark KEEP-02 complete.
 
 
 ## Phase 2 report
@@ -122,7 +127,7 @@
 ## Next
 
 1. Phase 2: continuing `atlas-llm` — mock-server streaming, tool-call assembly, cancellation, timeouts, retries/backoff, models.dev catalog/cache, setup key flow, reasoning stripping, reasoning-only retry, identity injection, fallback; mock-server proof.
-2. Phase 3: `P3-01` through `P3-PROOF` done; Phase 4: `P4-01` through `P4-06`, `P4-09`, and `P4-PROOF` done; P4-07 (coding workflow) and P4-08 (self-modification workflow) remain blocked on safe host-side approval/installer integration.
+2. Phase 3 and Phase 4 evidence is recorded above. Continue with the Keep prerequisite; browser login and payment are explicitly deferred.
 
 ## How to run
 

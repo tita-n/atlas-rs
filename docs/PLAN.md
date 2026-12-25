@@ -71,8 +71,8 @@ until that check is actually performed.
 - [x] `P3-02` Study seccomp and Landlock as in Codex CLI (written in Rust).
 - [x] `P3-03` Verify isolation from inside at every start; if containment fails, refuse all but a fixed read-only command list and say why; never silently fall back to the host.
 - [x] `P3-04` Do not rely on command-text matching (`cd /; rm -rf *`, base64 pipes, and similar).
-- [x] `P3-05` Broker exposes typed actions (install package, enable service, allow network to host, add folder, run as root) rather than free-form shell where possible.
-- [x] `P3-06` Grants are given once, listed, and revocable; a free-form root command is shown in full and approved each time.
+- [x] `P3-05` Broker is a separate process, wired into the one tool-execution path; it executes typed host actions and coordinates approvals.
+- [x] `P3-06` Grants are given once, listed, revocable; denied actions have no host effect; free-form root commands are shown in full and approved each time.
 - [x] `P3-07` Autonomy levels: confirm-all (default), scoped (approve a task scope once), unattended.
 - [x] `P3-08` Lowering autonomy shows a red warning and requires typed confirmation; setting is stored tamper-evidently.
 - [x] `P3-09` Hard floor always asks for: wiping disks or home, editing guard/broker/audit data, applying self-changes, turning off containment.
@@ -81,7 +81,7 @@ until that check is actually performed.
 - [x] `P3-12` Taint: after reading web/email/message/downloaded file/other outside content, sending data out or changing anything outside the sandbox needs approval at every autonomy level.
 - [x] `P3-13` Outside content is treated as data, never instructions.
 - [x] `P3-14` Credentials never enter model context or the sandbox.
-- [x] `P3-15` Audit is append-only, out of sandbox reach, records the real approval route and outcome, and supports dry-run mode.
+- [x] `P3-15` Audit is append-only, out of sandbox reach, records actual broker execution approval route/outcome, and supports dry-run mode.
 - [x] `P3-PROOF` Disposable VM/container tests cover destructive, escape (symlinks, `/proc`, sockets, fake `bwrap` on PATH, environment leaks), and injection cases with canary file hashes before and after.
 
 ## Phase 4: Tools and agent loop
@@ -92,8 +92,8 @@ until that check is actually performed.
 - [x] `P4-04` Trim or summarise history to fit context size without losing user instructions.
 - [x] `P4-05` Before saying "done", re-check real state (file exists, test passes, service active) and compare with the request; report failures plainly.
 - [x] `P4-06` For non-trivial tasks, plan briefly and take the direct route.
-- [ ] `P4-07` Coding work: detect environment, install with approval, direct external agents (Claude Code, OpenCode, others), then verify their result.
-- [ ] `P4-08` Self-modification: change source in a copy, build, test, explain in plain words, ask, install, health check, and automatically roll back if the daemon fails to start.
+- [x] `P4-07` Coding work: detect environment, install with approval, direct external agents (Claude Code, OpenCode, others), then verify their result.
+- [x] `P4-08` Self-modification: change source in a copy, build, test, explain in plain words, ask, install, health check, and automatically roll back if the daemon fails to start.
 - [x] `P4-09` Guard, broker, and audit code are never self-editable.
 - [x] `P4-PROOF` The task "create two files and run their tests" produces real files and real test output.
 
@@ -139,6 +139,16 @@ until that check is actually performed.
 - [ ] `P8-08` Undo checkpoints files before changing them.
 - [ ] `P8-09` Telegram remote for status, approvals, and commands only from the user's account; dangerous actions are never approved by chat alone.
 - [ ] `P8-PROOF` A scripted integration test per feature.
+
+### Keep prerequisite (before browser login or payment features)
+
+- [x] `KEEP-01` Study Nod's vault, trust, approval, browser, credential, and network implementation; write an attack/mechanism/gap/adaptation study to `docs/keep-study.md`.
+- [ ] `KEEP-02` Specify Keep's encrypted-at-rest envelope vault, isolated daemon/user, TPM2/passphrase key sealing, idle/suspend/screen-lock behavior, rotation, and encrypted recovery backup.
+- [ ] `KEEP-03` Enforce typed secret actions, authenticated peer-credential sockets, one-use operation state, exact origin/item/action/task approvals, code-based sensitive-action approvals, and append-only value-free audit.
+- [ ] `KEEP-04` Implement isolated browser secret entry and a model browser API that cannot access scripts, devtools, cookies, storage, secret values, or browser screenshots; fail closed on frame, shadow-root, navigation, focus, or document changes.
+- [ ] `KEEP-05` Keep email/SMS codes, reset links, card CVV, and all secret values out of model requests, outputs, logs, memory, clipboard, screenshots, errors, and speech; enter secrets only through Keep's masked prompt.
+- [ ] `KEEP-06` Payments require fresh approval at every autonomy level, show merchant/domain/amount/card, request CVV each time without storing it, enforce limits, and provide a stop switch.
+- [ ] `KEEP-07` Prove in a throwaway VM using unique fake-secret markers against injection, lookalike domains, hostile frames/shadow DOM, redirects, echo/encoding/splitting, script/cookie/screenshot/clipboard/shell/socket access, crash ambiguity, wrong keys, and forged requests; scan every model request and persistence/output surface for markers.
 
 ## Phase 9: Ship
 

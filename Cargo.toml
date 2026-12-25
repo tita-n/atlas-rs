@@ -9,6 +9,7 @@ members = [
     "crates/atlas-tools",
     "crates/atlas-agent",
     "crates/atlas-llm",
+    "crates/atlas-keep",
     "crates/atlas-daemon",
     "crates/atlas-cli",
 ]

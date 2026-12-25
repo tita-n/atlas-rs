@@ -814,7 +814,9 @@ Before replacement it backs up the four binaries and the service unit; failed
 installation/restart/readiness restores prior files and prior enabled state,
 then reloads and restarts the prior service. The `ATLAS_INSTALL_ROOT` path is
 staging-only and never invokes systemd. A release build and staged install
-passed; a forced unhealthy candidate restored the previous bytes in a
-disposable HOME. The PTY harness did not observe the installer process exit
-cleanly after rollback, so P4-08 remains open until that lifecycle is
-deterministically tested and fixed. No live user installation was changed.
+passed; a forced unhealthy candidate ran through the broker update path with a
+mocked service manager and disposable HOME. The caller observed exit status 1,
+prior binary/unit hashes matched after rollback, the old daemon process
+remained running, `atlas ping` passed against the restored install, and no
+test-scoped child processes remained. No live user installation was changed
+for the forced-failure proof.
