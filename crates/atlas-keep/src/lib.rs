@@ -235,3 +235,27 @@ fn append_part(encoded: &mut Vec<u8>, part: &[u8]) {
     encoded.extend_from_slice(&(part.len() as u64).to_be_bytes());
     encoded.extend_from_slice(part);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{decrypt, encrypt, VaultContext, VaultError};
+
+    #[test]
+    fn ciphertext_tampering_fails_authentication() {
+        let key = [0x62; 32];
+        let context =
+            VaultContext::new("owner", "record-1", "login-password").expect("valid context");
+        let mut envelope =
+            encrypt(&key, "key-1", &context, b"private value").expect("encrypt value");
+        let last = envelope
+            .ciphertext
+            .last_mut()
+            .expect("GCM ciphertext includes an authentication tag");
+        *last ^= 1;
+
+        assert_eq!(
+            decrypt(&key, "key-1", &context, &envelope).err(),
+            Some(VaultError::AuthenticationFailed)
+        );
+    }
+}
