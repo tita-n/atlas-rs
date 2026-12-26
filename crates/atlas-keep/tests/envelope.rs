@@ -183,3 +183,65 @@ fn rotation_reencrypts_record_under_new_master_key_and_key_id() {
         Some(VaultError::AuthenticationFailed)
     );
 }
+
+#[test]
+fn serialized_value_and_recovery_envelopes_round_trip_without_plaintext() {
+    let master = [0x38; 32];
+    let passphrase = b"test-only serialized recovery phrase";
+    let record_context = context("atlas-user", "record-serialization-test", "login-password");
+    let recovery_context = context("atlas-user", "master-key-v1", "recovery");
+    let marker = b"KEEP-SERIALIZATION-TEST-NOT-A-REAL-SECRET";
+    let value_envelope =
+        encrypt(&master, "master-v1", &record_context, marker).expect("encrypt value");
+    let recovery_envelope =
+        seal_recovery_key(&master, passphrase, &recovery_context).expect("seal recovery key");
+
+    let value_bytes = value_envelope.to_bytes().expect("encode value envelope");
+    let recovery_bytes = recovery_envelope
+        .to_bytes()
+        .expect("encode recovery envelope");
+    assert!(!value_bytes
+        .windows(marker.len())
+        .any(|window| window == marker));
+    assert!(!recovery_bytes
+        .windows(master.len())
+        .any(|window| window == master));
+
+    let value_read = atlas_keep::EncryptedEnvelope::from_bytes(&value_bytes)
+        .expect("parse persisted value envelope");
+    let recovery_read = atlas_keep::RecoveryEnvelope::from_bytes(&recovery_bytes)
+        .expect("parse persisted recovery envelope");
+    let recovered_master =
+        open_recovery_key(passphrase, &recovery_context, &recovery_read).expect("recover key");
+    assert_eq!(
+        decrypt(&recovered_master, "master-v1", &record_context, &value_read)
+            .expect("decrypt persisted test record")
+            .as_slice(),
+        marker
+    );
+}
+
+#[test]
+fn serialized_envelopes_reject_truncation_trailing_bytes_and_bad_versions() {
+    let master = [0x39; 32];
+    let record_context = context("atlas-user", "record-malformed-test", "login-password");
+    let envelope = encrypt(&master, "master-v1", &record_context, b"test").expect("encrypt");
+    let bytes = envelope.to_bytes().expect("encode envelope");
+
+    assert_eq!(
+        atlas_keep::EncryptedEnvelope::from_bytes(&bytes[..bytes.len() - 1]).err(),
+        Some(VaultError::InvalidEnvelope)
+    );
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert_eq!(
+        atlas_keep::EncryptedEnvelope::from_bytes(&trailing).err(),
+        Some(VaultError::InvalidEnvelope)
+    );
+    let mut unsupported = bytes;
+    unsupported[4] = 2;
+    assert_eq!(
+        atlas_keep::EncryptedEnvelope::from_bytes(&unsupported).err(),
+        Some(VaultError::UnsupportedVersion)
+    );
+}

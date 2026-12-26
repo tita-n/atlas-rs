@@ -12,6 +12,10 @@ const RECOVERY_NONCE_BYTES: usize = 12;
 const RECOVERY_KEY_BYTES: usize = 32;
 const MIN_RECOVERY_PASSPHRASE_BYTES: usize = 12;
 const MAX_RECOVERY_PASSPHRASE_BYTES: usize = 4096;
+const MAX_KEY_ID_BYTES: usize = 128;
+const MAX_ENVELOPE_CIPHERTEXT_BYTES: usize = 16 * 1024 * 1024;
+const VALUE_ENVELOPE_MAGIC: &[u8; 4] = b"ATKV";
+const RECOVERY_ENVELOPE_MAGIC: &[u8; 4] = b"ATKR";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum VaultError {
@@ -25,8 +29,8 @@ pub enum VaultError {
     UnsupportedVersion,
     #[error("recovery passphrase must be between 12 and 4096 bytes")]
     InvalidPassphrase,
-    #[error("recovery envelope is malformed")]
-    InvalidRecoveryEnvelope,
+    #[error("encrypted envelope is malformed")]
+    InvalidEnvelope,
 }
 
 /// Non-secret identity metadata used as AES-256-GCM associated data.
@@ -95,6 +99,98 @@ impl EncryptedEnvelope {
     pub fn ciphertext(&self) -> &[u8] {
         &self.ciphertext
     }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, VaultError> {
+        let key_id_len =
+            u16::try_from(self.key_id.len()).map_err(|_| VaultError::InvalidEnvelope)?;
+        let wrapped_key_len =
+            u32::try_from(self.wrapped_key.len()).map_err(|_| VaultError::InvalidEnvelope)?;
+        let ciphertext_len =
+            u32::try_from(self.ciphertext.len()).map_err(|_| VaultError::InvalidEnvelope)?;
+        let mut bytes = Vec::with_capacity(
+            5 + 2
+                + self.key_id.len()
+                + self.key_nonce.len()
+                + 4
+                + self.wrapped_key.len()
+                + self.value_nonce.len()
+                + 4
+                + self.ciphertext.len(),
+        );
+        bytes.extend_from_slice(VALUE_ENVELOPE_MAGIC);
+        bytes.push(self.version);
+        bytes.extend_from_slice(&key_id_len.to_be_bytes());
+        bytes.extend_from_slice(self.key_id.as_bytes());
+        bytes.extend_from_slice(&self.key_nonce);
+        bytes.extend_from_slice(&wrapped_key_len.to_be_bytes());
+        bytes.extend_from_slice(&self.wrapped_key);
+        bytes.extend_from_slice(&self.value_nonce);
+        bytes.extend_from_slice(&ciphertext_len.to_be_bytes());
+        bytes.extend_from_slice(&self.ciphertext);
+        Ok(bytes)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, VaultError> {
+        let mut cursor = 0;
+        if take(bytes, &mut cursor, VALUE_ENVELOPE_MAGIC.len())? != VALUE_ENVELOPE_MAGIC {
+            return Err(VaultError::InvalidEnvelope);
+        }
+        let version = take(bytes, &mut cursor, 1)?[0];
+        if version != 1 {
+            return Err(VaultError::UnsupportedVersion);
+        }
+        let key_id_len = u16::from_be_bytes(
+            take(bytes, &mut cursor, 2)?
+                .try_into()
+                .map_err(|_| VaultError::InvalidEnvelope)?,
+        ) as usize;
+        if key_id_len == 0 || key_id_len > MAX_KEY_ID_BYTES {
+            return Err(VaultError::InvalidEnvelope);
+        }
+        let key_id = std::str::from_utf8(take(bytes, &mut cursor, key_id_len)?)
+            .map_err(|_| VaultError::InvalidEnvelope)?
+            .to_owned();
+        if key_id.as_bytes().contains(&0) {
+            return Err(VaultError::InvalidEnvelope);
+        }
+        let key_nonce = take(bytes, &mut cursor, 12)?
+            .try_into()
+            .map_err(|_| VaultError::InvalidEnvelope)?;
+        let wrapped_key_len = u32::from_be_bytes(
+            take(bytes, &mut cursor, 4)?
+                .try_into()
+                .map_err(|_| VaultError::InvalidEnvelope)?,
+        ) as usize;
+        if wrapped_key_len != RECOVERY_KEY_BYTES + ring::aead::AES_256_GCM.tag_len() {
+            return Err(VaultError::InvalidEnvelope);
+        }
+        let wrapped_key = take(bytes, &mut cursor, wrapped_key_len)?.to_vec();
+        let value_nonce = take(bytes, &mut cursor, 12)?
+            .try_into()
+            .map_err(|_| VaultError::InvalidEnvelope)?;
+        let ciphertext_len = u32::from_be_bytes(
+            take(bytes, &mut cursor, 4)?
+                .try_into()
+                .map_err(|_| VaultError::InvalidEnvelope)?,
+        ) as usize;
+        if ciphertext_len < ring::aead::AES_256_GCM.tag_len()
+            || ciphertext_len > MAX_ENVELOPE_CIPHERTEXT_BYTES
+        {
+            return Err(VaultError::InvalidEnvelope);
+        }
+        let ciphertext = take(bytes, &mut cursor, ciphertext_len)?.to_vec();
+        if cursor != bytes.len() {
+            return Err(VaultError::InvalidEnvelope);
+        }
+        Ok(Self {
+            version,
+            key_id,
+            key_nonce,
+            wrapped_key,
+            value_nonce,
+            ciphertext,
+        })
+    }
 }
 
 /// Passphrase-wrapped master key for offline recovery. The passphrase-derived
@@ -117,6 +213,55 @@ impl RecoveryEnvelope {
 
     pub fn ciphertext(&self) -> &[u8] {
         &self.ciphertext
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, VaultError> {
+        let ciphertext_len =
+            u32::try_from(self.ciphertext.len()).map_err(|_| VaultError::InvalidEnvelope)?;
+        let mut bytes =
+            Vec::with_capacity(5 + self.salt.len() + self.nonce.len() + 4 + self.ciphertext.len());
+        bytes.extend_from_slice(RECOVERY_ENVELOPE_MAGIC);
+        bytes.push(self.version);
+        bytes.extend_from_slice(&self.salt);
+        bytes.extend_from_slice(&self.nonce);
+        bytes.extend_from_slice(&ciphertext_len.to_be_bytes());
+        bytes.extend_from_slice(&self.ciphertext);
+        Ok(bytes)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, VaultError> {
+        let mut cursor = 0;
+        if take(bytes, &mut cursor, RECOVERY_ENVELOPE_MAGIC.len())? != RECOVERY_ENVELOPE_MAGIC {
+            return Err(VaultError::InvalidEnvelope);
+        }
+        let version = take(bytes, &mut cursor, 1)?[0];
+        if version != 1 {
+            return Err(VaultError::UnsupportedVersion);
+        }
+        let salt = take(bytes, &mut cursor, RECOVERY_SALT_BYTES)?
+            .try_into()
+            .map_err(|_| VaultError::InvalidEnvelope)?;
+        let nonce = take(bytes, &mut cursor, RECOVERY_NONCE_BYTES)?
+            .try_into()
+            .map_err(|_| VaultError::InvalidEnvelope)?;
+        let ciphertext_len = u32::from_be_bytes(
+            take(bytes, &mut cursor, 4)?
+                .try_into()
+                .map_err(|_| VaultError::InvalidEnvelope)?,
+        ) as usize;
+        if ciphertext_len != RECOVERY_KEY_BYTES + ring::aead::AES_256_GCM.tag_len() {
+            return Err(VaultError::InvalidEnvelope);
+        }
+        let ciphertext = take(bytes, &mut cursor, ciphertext_len)?.to_vec();
+        if cursor != bytes.len() {
+            return Err(VaultError::InvalidEnvelope);
+        }
+        Ok(Self {
+            version,
+            salt,
+            nonce,
+            ciphertext,
+        })
     }
 }
 
@@ -153,7 +298,7 @@ pub fn encrypt(
 ) -> Result<EncryptedEnvelope, VaultError> {
     let key_id = key_id.into();
     validate_master_key(master_key)?;
-    if key_id.is_empty() || key_id.as_bytes().contains(&0) {
+    if key_id.is_empty() || key_id.len() > MAX_KEY_ID_BYTES || key_id.as_bytes().contains(&0) {
         return Err(VaultError::InvalidContext);
     }
 
@@ -260,7 +405,7 @@ pub fn seal_recovery_key(
         .map_err(|_| VaultError::AuthenticationFailed)?;
 
     let iterations =
-        NonZeroU32::new(RECOVERY_PBKDF2_ITERATIONS).ok_or(VaultError::InvalidRecoveryEnvelope)?;
+        NonZeroU32::new(RECOVERY_PBKDF2_ITERATIONS).ok_or(VaultError::InvalidEnvelope)?;
     let mut wrapping_key = Zeroizing::new([0_u8; RECOVERY_KEY_BYTES]);
     pbkdf2::derive(
         pbkdf2::PBKDF2_HMAC_SHA256,
@@ -293,11 +438,11 @@ pub fn open_recovery_key(
         return Err(VaultError::UnsupportedVersion);
     }
     if envelope.ciphertext.len() < ring::aead::AES_256_GCM.tag_len() {
-        return Err(VaultError::InvalidRecoveryEnvelope);
+        return Err(VaultError::InvalidEnvelope);
     }
 
     let iterations =
-        NonZeroU32::new(RECOVERY_PBKDF2_ITERATIONS).ok_or(VaultError::InvalidRecoveryEnvelope)?;
+        NonZeroU32::new(RECOVERY_PBKDF2_ITERATIONS).ok_or(VaultError::InvalidEnvelope)?;
     let mut wrapping_key = Zeroizing::new([0_u8; RECOVERY_KEY_BYTES]);
     pbkdf2::derive(
         pbkdf2::PBKDF2_HMAC_SHA256,
@@ -327,6 +472,15 @@ fn validate_recovery_passphrase(passphrase: &[u8]) -> Result<(), VaultError> {
         return Err(VaultError::InvalidPassphrase);
     }
     Ok(())
+}
+
+fn take<'a>(bytes: &'a [u8], cursor: &mut usize, length: usize) -> Result<&'a [u8], VaultError> {
+    let end = cursor
+        .checked_add(length)
+        .ok_or(VaultError::InvalidEnvelope)?;
+    let value = bytes.get(*cursor..end).ok_or(VaultError::InvalidEnvelope)?;
+    *cursor = end;
+    Ok(value)
 }
 
 fn validate_master_key(master_key: &[u8]) -> Result<(), VaultError> {

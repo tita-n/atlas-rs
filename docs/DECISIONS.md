@@ -843,5 +843,8 @@ record was opened using the passphrase-recovered key, modeling an unavailable
 TPM. `rotate_envelope` uses a zeroizing plaintext result to decrypt and
 re-encrypt one record under the new master key/key ID; the old envelope remains
 unchanged until its caller commits the replacement. Transactional all-record
-rotation and retirement of old TPM credentials remain required. This decision
-does not authorize any privileged commands.
+rotation and retirement of old TPM credentials remain required. Both item and
+recovery envelopes have bounded, versioned binary encodings that reject
+truncation, trailing bytes and unsupported versions. Their wire format does
+not yet provide an atomic filesystem store or complete backup bundle. This
+decision does not authorize any privileged commands.
