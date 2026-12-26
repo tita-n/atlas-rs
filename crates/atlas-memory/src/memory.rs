@@ -1,12 +1,14 @@
 //! Phase 5 memory: one continuous conversation, quoted facts, corrections,
 //! retrieval/prompt assembly, personality, and legacy Atlas import.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use atlas_llm::{
     CancellationToken, CompletionRequest, Message as LlmMessage, Provider, Role as LlmRole,
 };
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use crate::{Database, MemoryError};
 
@@ -1035,4 +1037,337 @@ impl CorrectionExtractor {
         let candidates = parse_correction_extraction(&response.content);
         db.store_correction_candidates(user_message_id, assistant_content, &candidates)
     }
+}
+
+const LEGACY_MESSAGE_METADATA_PREFIX: &str = "old-atlas:";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    pub messages_imported: usize,
+    pub facts_imported: usize,
+    pub corrections_imported: usize,
+    pub skipped: usize,
+}
+
+impl Database {
+    /// Imports facts, standing corrections, and conversation messages from an
+    /// old Atlas SQLite database. Every imported fact/correction must cite a
+    /// real user message; unsupported legacy rows are skipped and reported.
+    /// Re-running the import is idempotent for messages and duplicate values.
+    pub fn import_old_atlas(&self, path: &Path) -> Result<ImportReport, MemoryError> {
+        let metadata = std::fs::symlink_metadata(path)
+            .map_err(|error| MemoryError::Import(format!("cannot read database: {error}")))?;
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return Err(MemoryError::Import(
+                "old Atlas database must be a regular file".to_owned(),
+            ));
+        }
+        let legacy = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| MemoryError::Import(format!("cannot open database: {error}")))?;
+        let mut report = ImportReport::default();
+        let mut old_messages: Vec<(i64, String, String)> = Vec::new();
+        let mut old_id_map: BTreeMap<i64, i64> = BTreeMap::new();
+
+        if table_exists(&legacy, "messages")? {
+            let mut statement = legacy
+                .prepare("SELECT id, role, content FROM messages ORDER BY id ASC")
+                .map_err(import_error)?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(import_error)?;
+            for row in rows {
+                let (old_id, role, content) = row.map_err(import_error)?;
+                old_messages.push((old_id, role.clone(), content.clone()));
+                let Some(new_role) = legacy_role(&role) else {
+                    report.skipped += 1;
+                    continue;
+                };
+                if content.trim().is_empty() {
+                    report.skipped += 1;
+                    continue;
+                }
+                let metadata = format!("{LEGACY_MESSAGE_METADATA_PREFIX}{old_id}");
+                let existing: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT id FROM messages WHERE metadata = ?1 LIMIT 1",
+                        params![metadata],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(new_id) = existing {
+                    old_id_map.insert(old_id, new_id);
+                } else {
+                    let stored = self.append_message(new_role, &content, Some(&metadata))?;
+                    old_id_map.insert(old_id, stored.id);
+                    report.messages_imported += 1;
+                }
+            }
+        }
+
+        if table_exists(&legacy, "memory_facts")? {
+            let columns = table_columns(&legacy, "memory_facts")?;
+            let category = if columns.iter().any(|column| column == "category") {
+                "category"
+            } else {
+                "NULL"
+            };
+            let source = if columns.iter().any(|column| column == "source_message_id") {
+                "source_message_id"
+            } else {
+                "NULL"
+            };
+            let quote = if columns.iter().any(|column| column == "quote") {
+                "quote"
+            } else {
+                "NULL"
+            };
+            let sql = format!(
+                "SELECT id, content, {category}, {source}, {quote}
+                 FROM memory_facts ORDER BY id ASC"
+            );
+            let mut statement = legacy.prepare(&sql).map_err(import_error)?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                })
+                .map_err(import_error)?;
+            let mut existing_values = self
+                .list_facts()?
+                .into_iter()
+                .map(|fact| normalize_quote(&fact.value))
+                .collect::<BTreeSet<_>>();
+            for row in rows {
+                let (_, content, category, source_old, legacy_quote) = row.map_err(import_error)?;
+                let value = content.trim();
+                if value.is_empty() || existing_values.contains(&normalize_quote(value)) {
+                    if value.is_empty() {
+                        report.skipped += 1;
+                    }
+                    continue;
+                }
+                let key = category
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|category| !category.is_empty())
+                    .unwrap_or("general");
+                let legacy_quote = legacy_quote
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|quote| !quote.is_empty());
+                let Some((old_source, old_content)) =
+                    choose_legacy_source(&old_messages, source_old, legacy_quote, value)
+                else {
+                    report.skipped += 1;
+                    continue;
+                };
+                let Some(new_source) = old_id_map.get(&old_source).copied() else {
+                    report.skipped += 1;
+                    continue;
+                };
+                let quote = legacy_quote.unwrap_or(old_content.as_str());
+                if !fact_quote_supported_by(&old_content, quote) {
+                    report.skipped += 1;
+                    continue;
+                }
+                match self.store_fact(key, value, quote, new_source) {
+                    Ok(fact) => {
+                        existing_values.insert(normalize_quote(&fact.value));
+                        report.facts_imported += 1;
+                    }
+                    Err(MemoryError::InvalidFact { .. }) | Err(MemoryError::QuoteNotInUserText) => {
+                        report.skipped += 1;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        if table_exists(&legacy, "assistant_corrections")? {
+            let columns = table_columns(&legacy, "assistant_corrections")?;
+            let terms = if columns.iter().any(|column| column == "trigger_terms") {
+                "trigger_terms"
+            } else {
+                "''"
+            };
+            let source = if columns.iter().any(|column| column == "source_message_id") {
+                "source_message_id"
+            } else {
+                "NULL"
+            };
+            let quote = if columns.iter().any(|column| column == "quote") {
+                "quote"
+            } else {
+                "NULL"
+            };
+            let original = if columns.iter().any(|column| column == "original") {
+                "original"
+            } else {
+                "NULL"
+            };
+            let sql = format!(
+                "SELECT id, instruction, {terms}, {source}, {quote}, {original}
+                 FROM assistant_corrections ORDER BY id ASC"
+            );
+            let mut statement = legacy.prepare(&sql).map_err(import_error)?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                    ))
+                })
+                .map_err(import_error)?;
+            let mut existing = self
+                .list_corrections()?
+                .into_iter()
+                .map(|correction| normalize_quote(&correction.correction))
+                .collect::<BTreeSet<_>>();
+            for row in rows {
+                let (_, instruction, raw_terms, source_old, legacy_quote, legacy_original) =
+                    row.map_err(import_error)?;
+                let instruction = instruction.trim();
+                if instruction.is_empty() || existing.contains(&normalize_quote(instruction)) {
+                    if instruction.is_empty() {
+                        report.skipped += 1;
+                    }
+                    continue;
+                }
+                let legacy_quote = legacy_quote
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|quote| !quote.is_empty());
+                let Some((old_source, old_content)) =
+                    choose_legacy_source(&old_messages, source_old, legacy_quote, instruction)
+                else {
+                    report.skipped += 1;
+                    continue;
+                };
+                let Some(new_source) = old_id_map.get(&old_source).copied() else {
+                    report.skipped += 1;
+                    continue;
+                };
+                let quote = legacy_quote.unwrap_or(old_content.as_str());
+                if !fact_quote_supported_by(&old_content, quote) {
+                    report.skipped += 1;
+                    continue;
+                }
+                let trigger_terms = raw_terms
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                let original = legacy_original
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|original| !original.is_empty())
+                    .unwrap_or("legacy correction");
+                match self.store_correction_with_terms(
+                    original,
+                    instruction,
+                    quote,
+                    &trigger_terms,
+                    new_source,
+                ) {
+                    Ok(correction) => {
+                        existing.insert(normalize_quote(&correction.correction));
+                        report.corrections_imported += 1;
+                    }
+                    Err(MemoryError::InvalidCorrection { .. })
+                    | Err(MemoryError::QuoteNotInUserText) => {
+                        report.skipped += 1;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        Ok(report)
+    }
+}
+
+fn import_error(error: rusqlite::Error) -> MemoryError {
+    MemoryError::Import(error.to_string())
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, MemoryError> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |row| row.get(0),
+        )
+        .map_err(import_error)?;
+    Ok(count > 0)
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, MemoryError> {
+    let mut statement = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(import_error)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(import_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(import_error)
+}
+
+fn legacy_role(role: &str) -> Option<MessageRole> {
+    match role {
+        "system" => Some(MessageRole::System),
+        "user" => Some(MessageRole::User),
+        "assistant" => Some(MessageRole::Assistant),
+        "tool" => Some(MessageRole::Tool),
+        _ => None,
+    }
+}
+
+fn choose_legacy_source(
+    old_messages: &[(i64, String, String)],
+    source_old: Option<i64>,
+    legacy_quote: Option<&str>,
+    fallback_text: &str,
+) -> Option<(i64, String)> {
+    if let Some(source_id) = source_old {
+        if let Some((_, _, content)) = old_messages
+            .iter()
+            .find(|(id, role, _)| *id == source_id && role_is_user(role))
+        {
+            let quote = legacy_quote.unwrap_or(content.as_str());
+            if fact_quote_supported_by(content, quote) {
+                return Some((source_id, content.clone()));
+            }
+        }
+    }
+    if let Some(quote) = legacy_quote {
+        if let Some((id, _, content)) = old_messages.iter().find(|(_, role, content)| {
+            role_is_user(role) && fact_quote_supported_by(content, quote)
+        }) {
+            return Some((*id, content.clone()));
+        }
+    }
+    old_messages
+        .iter()
+        .find(|(_, role, content)| {
+            role_is_user(role) && fact_quote_supported_by(content, fallback_text)
+        })
+        .map(|(id, _, content)| (*id, content.clone()))
+}
+
+fn role_is_user(role: &str) -> bool {
+    role == "user"
 }

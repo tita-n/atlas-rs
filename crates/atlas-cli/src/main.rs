@@ -8,6 +8,7 @@ use atlas_core::protocol::StatusInfo;
 use atlas_guard::autonomy::AutonomyLevel;
 use atlas_guard::autonomy_store::{AutonomyChange, AutonomyStore, EvidenceState};
 use atlas_guard::sudo_password::{SudoPassword, SudoPasswordStore};
+use atlas_memory::Database;
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
@@ -46,10 +47,55 @@ enum Command {
         #[command(subcommand)]
         command: SudoPasswordCommand,
     },
+    /// View, edit, or delete remembered facts/corrections, or import old Atlas memory
+    Memory {
+        #[command(subcommand)]
+        command: MemoryCommand,
+    },
     /// Manage the Atlas daemon
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MemoryCommand {
+    /// List remembered facts and corrections
+    List,
+    /// Edit a fact's key and value
+    EditFact {
+        /// Fact id shown by `atlas memory list`
+        id: i64,
+        /// Replacement category/key
+        #[arg(long)]
+        key: String,
+        /// Replacement fact text
+        #[arg(long)]
+        value: String,
+    },
+    /// Delete a fact
+    DeleteFact {
+        /// Fact id shown by `atlas memory list`
+        id: i64,
+    },
+    /// Edit a standing correction
+    EditCorrection {
+        /// Correction id shown by `atlas memory list`
+        id: i64,
+        /// Replacement instruction
+        #[arg(long)]
+        correction: String,
+    },
+    /// Delete a standing correction
+    DeleteCorrection {
+        /// Correction id shown by `atlas memory list`
+        id: i64,
+    },
+    /// Import facts, corrections, and messages from an old Atlas SQLite database
+    Import {
+        /// Path to the old Atlas database file
+        path: std::path::PathBuf,
     },
 }
 
@@ -140,6 +186,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::SudoPassword { command } => {
             run_sudo_password(command)?;
+        }
+        Command::Memory { command } => {
+            run_memory(&paths, command)?;
         }
         command => {
             let config = Config::load(&paths.config_file())?;
@@ -286,7 +335,7 @@ async fn run_command(
             run_setup(paths, provider, base_url)?;
             return Ok(());
         }
-        Command::Autonomy { .. } | Command::SudoPassword { .. } => {
+        Command::Autonomy { .. } | Command::SudoPassword { .. } | Command::Memory { .. } => {
             // Handled locally before the daemon runtime starts.
             return Ok(());
         }
@@ -309,6 +358,63 @@ async fn run_command(
             let mut client = connect(paths, config).await?;
             client.shutdown().await?;
             println!("shutdown requested");
+        }
+    }
+    Ok(())
+}
+
+fn run_memory(
+    paths: &AtlasPaths,
+    command: MemoryCommand,
+) -> Result<(), Box<dyn std::error::Error>> {
+    paths.ensure_private_dirs()?;
+    let database = Database::open(&paths.database_file())?;
+    match command {
+        MemoryCommand::List => {
+            let facts = database.list_facts()?;
+            println!("facts: {}", facts.len());
+            for fact in facts {
+                println!("fact #{} [{}]: {}", fact.id, fact.key, fact.value);
+            }
+            let corrections = database.list_corrections()?;
+            println!("corrections: {}", corrections.len());
+            for correction in corrections {
+                println!("correction #{}: {}", correction.id, correction.correction);
+            }
+        }
+        MemoryCommand::EditFact { id, key, value } => {
+            let Some(fact) = database.update_fact(id, &key, &value)? else {
+                return Err(format!("fact #{id} not found").into());
+            };
+            println!("fact #{} [{}]: {}", fact.id, fact.key, fact.value);
+        }
+        MemoryCommand::DeleteFact { id } => {
+            if !database.delete_fact(id)? {
+                return Err(format!("fact #{id} not found").into());
+            }
+            println!("fact #{id} deleted");
+        }
+        MemoryCommand::EditCorrection { id, correction } => {
+            let Some(updated) = database.update_correction(id, &correction)? else {
+                return Err(format!("correction #{id} not found").into());
+            };
+            println!("correction #{}: {}", updated.id, updated.correction);
+        }
+        MemoryCommand::DeleteCorrection { id } => {
+            if !database.delete_correction(id)? {
+                return Err(format!("correction #{id} not found").into());
+            }
+            println!("correction #{id} deleted");
+        }
+        MemoryCommand::Import { path } => {
+            let report = database.import_old_atlas(&path)?;
+            println!(
+                "imported messages={} facts={} corrections={} skipped={}",
+                report.messages_imported,
+                report.facts_imported,
+                report.corrections_imported,
+                report.skipped
+            );
         }
     }
     Ok(())

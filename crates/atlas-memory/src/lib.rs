@@ -9,7 +9,8 @@ mod memory;
 pub use memory::{
     build_memory_system_prompt, derive_trigger_terms, fact_quote_supported_by,
     parse_correction_extraction, parse_fact_extraction, Correction, CorrectionCandidate,
-    CorrectionExtractor, Fact, FactCandidate, FactExtractor, MessageRole, StoredMessage,
+    CorrectionExtractor, Fact, FactCandidate, FactExtractor, ImportReport, MessageRole,
+    StoredMessage,
 };
 
 pub const SCHEMA_VERSION: u32 = 3;
@@ -442,6 +443,8 @@ pub enum MemoryError {
     InvalidCorrection { reason: &'static str },
     #[error("memory extraction request failed: {0}")]
     Extraction(String),
+    #[error("old Atlas import failed: {0}")]
+    Import(String),
 }
 
 #[cfg(test)]

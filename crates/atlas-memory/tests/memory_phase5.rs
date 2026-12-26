@@ -330,3 +330,108 @@ async fn correction_extractor_stores_a_standing_instruction() {
     assert_eq!(stored[0].original, "I abbreviated it to AG.");
     assert_eq!(stored[0].source_message_id, Some(user.id));
 }
+
+fn create_legacy_atlas_database(path: &std::path::Path) {
+    let conn = Connection::open(path).expect("legacy database");
+    conn.execute_batch(
+        "CREATE TABLE messages (
+             id INTEGER PRIMARY KEY, role TEXT NOT NULL, content TEXT NOT NULL
+         );
+         CREATE TABLE memory_facts (
+             id INTEGER PRIMARY KEY, content TEXT NOT NULL,
+             category TEXT, source_message_id INTEGER
+         );
+         CREATE TABLE assistant_corrections (
+             id INTEGER PRIMARY KEY, instruction TEXT NOT NULL,
+             trigger_terms TEXT NOT NULL, source_message_id INTEGER
+         );
+         INSERT INTO messages (id, role, content) VALUES
+             (1, 'user', 'My name is Sam and I use Neovim.'),
+             (2, 'assistant', 'Noted.'),
+             (3, 'user', 'No, never abbreviate the project name agora.');
+         INSERT INTO memory_facts (id, content, category, source_message_id) VALUES
+             (1, 'User is called Sam', 'identity', 1),
+             (2, 'User uses Neovim', 'editor', 1),
+             (3, 'User has a parrot', 'pet', NULL);
+         INSERT INTO assistant_corrections (id, instruction, trigger_terms, source_message_id) VALUES
+             (1, 'Never abbreviate the project name agora', 'agora project', 3);",
+    )
+    .expect("legacy schema and rows");
+}
+
+#[test]
+fn imports_old_atlas_memory_and_supports_view_edit_delete() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let legacy_path = root.path().join("old-atlas.db");
+    create_legacy_atlas_database(&legacy_path);
+    let db = Database::open(&root.path().join("atlas.db")).expect("database");
+
+    let report = db.import_old_atlas(&legacy_path).expect("import legacy");
+    assert_eq!(report.messages_imported, 3);
+    assert_eq!(report.facts_imported, 2);
+    assert_eq!(report.corrections_imported, 1);
+    assert_eq!(report.skipped, 1, "unbacked parrot fact must be skipped");
+
+    let messages = db.conversation_messages(None).expect("messages");
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0].content, "My name is Sam and I use Neovim.");
+    assert_eq!(messages[0].metadata.as_deref(), Some("old-atlas:1"));
+
+    let facts = db.list_facts().expect("facts");
+    assert_eq!(facts.len(), 2);
+    assert_eq!(facts[0].value, "User is called Sam");
+    assert_eq!(facts[0].key, "identity");
+    assert_eq!(
+        facts[0].quote, "My name is Sam and I use Neovim.",
+        "legacy fact gets its supporting quote from the old user message"
+    );
+    assert_eq!(facts[0].source_message_id, Some(messages[0].id));
+
+    let corrections = db.list_corrections().expect("corrections");
+    assert_eq!(corrections.len(), 1);
+    assert_eq!(
+        corrections[0].correction,
+        "Never abbreviate the project name agora"
+    );
+    assert_eq!(
+        corrections[0].trigger_terms,
+        vec!["agora".to_owned(), "project".to_owned()]
+    );
+    assert_eq!(corrections[0].source_message_id, Some(messages[2].id));
+
+    let rerun = db.import_old_atlas(&legacy_path).expect("reimport");
+    assert_eq!(rerun.messages_imported, 0);
+    assert_eq!(rerun.facts_imported, 0);
+    assert_eq!(rerun.corrections_imported, 0);
+    assert_eq!(rerun.skipped, 1);
+    assert_eq!(db.conversation_message_count().expect("count"), 3);
+    assert_eq!(db.list_facts().expect("facts").len(), 2);
+    assert_eq!(db.list_corrections().expect("corrections").len(), 1);
+
+    let updated = db
+        .update_fact(facts[0].id, "identity", "User is called Sam Rivera")
+        .expect("update fact")
+        .expect("fact exists");
+    assert_eq!(updated.value, "User is called Sam Rivera");
+    assert!(db.delete_fact(facts[1].id).expect("delete fact"));
+    assert!(!db.delete_fact(facts[1].id).expect("delete missing fact"));
+    assert_eq!(db.list_facts().expect("facts after delete").len(), 1);
+
+    let updated = db
+        .update_correction(corrections[0].id, "Never write agora as AG")
+        .expect("update correction")
+        .expect("correction exists");
+    assert_eq!(updated.correction, "Never write agora as AG");
+    assert!(db
+        .delete_correction(corrections[0].id)
+        .expect("delete correction"));
+    assert!(db
+        .list_corrections()
+        .expect("corrections after delete")
+        .is_empty());
+
+    assert!(matches!(
+        db.import_old_atlas(&root.path().join("missing.db")),
+        Err(MemoryError::Import(_))
+    ));
+}

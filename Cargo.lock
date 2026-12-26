@@ -134,6 +134,7 @@ dependencies = [
  "clap",
  "futures-util",
  "rpassword",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "thiserror",
