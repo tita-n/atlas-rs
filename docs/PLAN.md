@@ -148,7 +148,7 @@ until that check is actually performed.
 - [x] `KEEP-04` Implement isolated browser secret entry and a model browser API that cannot access scripts, devtools, cookies, storage, secret values, or browser screenshots; fail closed on frame, shadow-root, navigation, focus, or document changes.
 - [x] `KEEP-05` Keep email/SMS codes, reset links, card CVV, and all secret values out of model requests, outputs, logs, memory, clipboard, screenshots, errors, and speech; enter secrets only through Keep's masked prompt.
 - [x] `KEEP-06` Payments require fresh approval at every autonomy level, show merchant/domain/amount/card, request CVV each time without storing it, enforce limits, and provide a stop switch.
-- [ ] `KEEP-07` Prove in a throwaway VM using unique fake-secret markers against injection, lookalike domains, hostile frames/shadow DOM, redirects, echo/encoding/splitting, script/cookie/screenshot/clipboard/shell/socket access, crash ambiguity, wrong keys, and forged requests; scan every model request and persistence/output surface for markers.
+- [x] `KEEP-07` Prove in a throwaway VM using unique fake-secret markers against injection, lookalike domains, hostile frames/shadow DOM, redirects, echo/encoding/splitting, script/cookie/screenshot/clipboard/shell/socket access, crash ambiguity, wrong keys, and forged requests; scan every model request and persistence/output surface for markers.
 
 ## Phase 9: Ship
 

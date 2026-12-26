@@ -38,6 +38,9 @@ const ALLOWED_CDP_METHODS: &[&str] = &[
     "DOM.getDocument",
     "Emulation.setScriptExecutionDisabled",
     "Input.insertText",
+    "Network.clearBrowserCache",
+    "Network.enable",
+    "Network.setCacheDisabled",
     "Page.createIsolatedWorld",
     "Page.enable",
     "Page.getFrameTree",
@@ -45,6 +48,8 @@ const ALLOWED_CDP_METHODS: &[&str] = &[
     "Runtime.enable",
     "Runtime.evaluate",
     "Target.attachToTarget",
+    "Target.createBrowserContext",
+    "Target.createTarget",
     "Target.getTargets",
 ];
 
@@ -278,6 +283,7 @@ impl CdpClient {
             .arg(CHROME_BINARY)
             .args([
                 "--headless=new",
+                "--incognito",
                 "--disable-gpu",
                 "--disable-dev-shm-usage",
                 "--no-first-run",
@@ -346,23 +352,28 @@ impl CdpClient {
             session_id: String::new(),
         };
         client.call_browser("Browser.getVersion", json!({}))?;
-        let targets = client.call_browser("Target.getTargets", json!({}))?;
-        let target_id = targets
-            .get("targetInfos")
-            .and_then(Value::as_array)
-            .and_then(|targets| {
-                targets.iter().find_map(|target| {
-                    (target.get("type").and_then(Value::as_str) == Some("page"))
-                        .then(|| {
-                            target
-                                .get("targetId")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned)
-                        })
-                        .flatten()
-                })
-            })
-            .ok_or(BrowserError::PageUnavailable)?;
+        // Every Keep browser page lives in a fresh off-the-record browser
+        // context disposed when this client detaches, so page responses,
+        // storage and service-worker data stay in memory and are never
+        // written into the on-disk profile's Default storage.
+        let context = client.call_browser(
+            "Target.createBrowserContext",
+            json!({"disposeOnDetach": true}),
+        )?;
+        let browser_context_id = context
+            .get("browserContextId")
+            .and_then(Value::as_str)
+            .ok_or(BrowserError::PageUnavailable)?
+            .to_owned();
+        let target = client.call_browser(
+            "Target.createTarget",
+            json!({"url": "about:blank", "browserContextId": browser_context_id}),
+        )?;
+        let target_id = target
+            .get("targetId")
+            .and_then(Value::as_str)
+            .ok_or(BrowserError::PageUnavailable)?
+            .to_owned();
         let attached = client.call_browser(
             "Target.attachToTarget",
             json!({"targetId": target_id, "flatten": true}),
@@ -376,6 +387,9 @@ impl CdpClient {
         client.call("Page.enable", json!({}))?;
         client.call("Runtime.enable", json!({}))?;
         client.call("DOM.enable", json!({}))?;
+        client.call("Network.enable", json!({}))?;
+        client.call("Network.setCacheDisabled", json!({"cacheDisabled": true}))?;
+        client.call("Network.clearBrowserCache", json!({}))?;
         for permission in ["clipboard-read", "clipboard-write"] {
             client.call_browser(
                 "Browser.setPermission",

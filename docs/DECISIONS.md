@@ -1177,3 +1177,30 @@ binding and the owner display; the owner issues a fresh six-digit code;
 Verification: `cargo test -p atlas-keep --test payments` 7 passed; full
 workspace `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
 `cargo test` -> `passed=278 failed=0`.
+
+### KEEP-07 adversarial marker proof and browser cache
+
+The KEEP-07 test uses unique per-run markers and sweeps every persisted file,
+temp directory, model-facing string and shell/proc output. The first run inside
+the throwaway container caught Chrome writing the echoed login marker into
+`Default/Cache/Cache_Data` from its on-disk HTTP cache. Fixed at the source:
+
+- Chrome pages now live in a fresh off-the-record CDP browser context created
+  with `Target.createBrowserContext { disposeOnDetach: true }` and a target
+  created in that context; `--incognito` is also passed.
+- The closed CDP allowlist now includes `Network.enable`,
+  `Network.setCacheDisabled` and `Network.clearBrowserCache` (still no cookie,
+  storage, screenshot, fetch interception, or input-synthesis methods), and
+  the client disables and clears the cache at launch.
+- Pre-existing CDP sessions no longer reuse a default-profile page target.
+  Browser profiles remain UID-owned 0700 directories removed on drop.
+- The test scans all long markers in every file and output; the four-digit CVV
+  is checked as a standalone numeric token only in UTF-8 text so random
+  binary ciphertext/cache digits cannot masquerade as the secret.
+
+`scripts/run-keep07-proof.sh` builds the binaries and runs the adversarial test
+inside a disposable bubblewrap container with `/` read-only, a private writable
+scratch bind at `/tmp`, a cleared environment, and no host `tmp`/home access;
+after the test it sweeps the container's writable paths for every printed
+marker. Evidence is recorded in `docs/PROGRESS.md` (throwaway container, not a
+full VM).

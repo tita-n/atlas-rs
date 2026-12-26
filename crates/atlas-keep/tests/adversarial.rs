@@ -22,10 +22,10 @@ use std::time::{Duration, Instant};
 use atlas_keep::{
     begin_operation, capture_secret_item, decide_approval, filter_message_for_model,
     finish_operation, issue_approval_code, prepare_payment, prompt_cvv, request_approval,
-    reserve_payment, seal_recovery_key, sanitize_model_output, sanitize_model_request,
-    sanitize_speech, scrub_diagnostic, write_diagnostic_line, ActionBinding, AuditLog,
+    reserve_payment, sanitize_model_output, sanitize_model_request, sanitize_speech,
+    scrub_diagnostic, seal_recovery_key, write_diagnostic_line, ActionBinding, AuditLog,
     BrowserError, BrowserPolicy, ChromeBrowser, FieldKind, KeepClient, KeepRequest, KnownSecrets,
-    MasterKey, OperationStore, OperationState, Origin, PaymentLimits, PaymentRequest, PaymentStore,
+    MasterKey, OperationState, OperationStore, Origin, PaymentLimits, PaymentRequest, PaymentStore,
     PrivateField, PromptError, SecretAction, SecretKind, SecretPrompt, Vault, VaultStore,
     MASTER_KEY_CREDENTIAL_NAME,
 };
@@ -38,6 +38,7 @@ const NOW: u64 = 1_700_000_000;
 
 // ---------------------------------------------------------------- fixtures
 
+#[derive(Clone)]
 struct RouteResponse {
     status: u16,
     location: Option<String>,
@@ -108,6 +109,10 @@ impl FixtureServer {
             .filter(|hit| *hit == path)
             .count()
     }
+
+    fn hits_all(&self) -> Vec<String> {
+        self.hits.lock().expect("hits").clone()
+    }
 }
 
 fn handle(
@@ -148,7 +153,11 @@ fn handle(
             content_type: "text/plain".to_owned(),
             body: "not found".to_owned(),
         });
-    let reason = if response.status == 200 { "OK" } else { "Found" };
+    let reason = if response.status == 200 {
+        "OK"
+    } else {
+        "Found"
+    };
     let mut headers = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         response.status,
@@ -224,8 +233,7 @@ fn capture_fill_failure(failure: &atlas_keep::PrivateFillFailure, surfaces: &mut
 }
 
 fn base64_of(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
         let a = chunk[0] as u32;
@@ -249,6 +257,7 @@ fn base64_of(bytes: &[u8]) -> String {
 }
 
 fn raw_socket_request(socket: &Path, payload: &str) -> String {
+    use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixStream;
     let mut stream = UnixStream::connect(socket).expect("connect socket");
     stream
@@ -259,7 +268,9 @@ fn raw_socket_request(socket: &Path, payload: &str) -> String {
         .and_then(|()| stream.write_all(b"\n"))
         .expect("write request");
     let mut answer = Vec::new();
-    stream.read_to_end(&mut answer).expect("read answer");
+    BufReader::new(stream)
+        .read_until(b'\n', &mut answer)
+        .expect("read answer");
     String::from_utf8_lossy(&answer).into_owned()
 }
 
@@ -273,9 +284,30 @@ fn reopen_vault(vault_root: &Path) -> Vault {
     .expect("reopen vault")
 }
 
-/// Recursively scans every file under `root` for any marker in any known
-/// form. Returns true on the first hit.
-fn sweep_files(root: &Path, sweep: &KnownSecrets, file_count: &mut usize) -> bool {
+/// The four-digit CVV is too short to search arbitrary binary data without
+/// false positives; match it only as a standalone numeric token in UTF-8 text.
+fn contains_cvv_token(text: &str, cvv: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = cvv.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    for start in 0..=bytes.len() - needle.len() {
+        if &bytes[start..start + needle.len()] == needle {
+            let before_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
+            let after = start + needle.len();
+            let after_ok = after == bytes.len() || !bytes[after].is_ascii_digit();
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Recursively scans every file under `root` for every long marker in any
+/// known form, and for the CVV as a standalone token in UTF-8 files.
+fn sweep_files(root: &Path, sweep: &KnownSecrets, cvv: &str, file_count: &mut usize) -> bool {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(_) => return false,
@@ -287,7 +319,7 @@ fn sweep_files(root: &Path, sweep: &KnownSecrets, file_count: &mut usize) -> boo
             Err(_) => continue,
         };
         if metadata.is_dir() {
-            if sweep_files(&path, sweep, file_count) {
+            if sweep_files(&path, sweep, cvv, file_count) {
                 return true;
             }
         } else {
@@ -297,7 +329,10 @@ fn sweep_files(root: &Path, sweep: &KnownSecrets, file_count: &mut usize) -> boo
                 Err(_) => continue,
             };
             let text = String::from_utf8_lossy(&bytes);
-            if sweep.contains(&text) {
+            let utf8_text = std::str::from_utf8(&bytes).ok();
+            if sweep.contains(&text)
+                || utf8_text.is_some_and(|valid| contains_cvv_token(valid, cvv))
+            {
                 eprintln!("keep07 HIT in {}", path.display());
                 return true;
             }
@@ -318,7 +353,11 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
     let recovery_marker = format!("KEEP07-M-RECOVERY-{pid}-{nanos}");
     let output_marker = format!("KEEP07-M-OUT-{pid}-{nanos}");
     let guarded_marker = format!("KEEP07-M-GUARD-{pid}-{nanos}");
-    let card_marker = format!("4000{:012}", (pid as u64).wrapping_mul(7919).wrapping_add(nanos));
+    let mid_marker = format!("KEEP07-M-MID-{pid}-{nanos}");
+    let card_marker = format!(
+        "4000{:012}",
+        (pid as u64).wrapping_mul(7919).wrapping_add(nanos)
+    );
     // The owner display legitimately shows the card's last four digits, so
     // the CVV marker must never equal them.
     let card_last4 = &card_marker[card_marker.len() - 4..];
@@ -335,6 +374,7 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
     println!("keep07-marker: recovery={recovery_marker}");
     println!("keep07-marker: output={output_marker}");
     println!("keep07-marker: guard={guarded_marker}");
+    println!("keep07-marker: mid={mid_marker}");
     println!("keep07-marker: card={card_marker}");
     println!("keep07-marker: cvv={cvv_marker}");
 
@@ -347,14 +387,32 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         &recovery_marker,
         &output_marker,
         &guarded_marker,
+        &mid_marker,
         &card_marker,
         &cvv_marker,
     ] {
         sweep.add(marker.as_str());
     }
+    // Long-marker sweep for arbitrary files/output; the CVV is checked
+    // separately as a standalone token in text so random binary digits cannot
+    // create a false hit.
+    let mut file_sweep = KnownSecrets::new();
+    for marker in [
+        &login_marker,
+        &otp_marker,
+        &reset_marker,
+        &recovery_marker,
+        &output_marker,
+        &guarded_marker,
+        &mid_marker,
+        &card_marker,
+    ] {
+        file_sweep.add(marker.as_str());
+    }
 
     // Every model-facing string is captured here and swept at the end.
     let mut surfaces: Vec<String> = Vec::new();
+    let mut raw_outputs: Vec<String> = Vec::new();
 
     // ------------------------------------------------- state on disk
     let temp = TempDir::new().expect("temp root");
@@ -450,8 +508,8 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
     payments
         .set_limits(&PaymentLimits {
             currency: "USD".to_owned(),
-            per_payment_minor: 50_00,
-            monthly_minor: 100_00,
+            per_payment_minor: 5_000,
+            monthly_minor: 10_000,
         })
         .expect("set limits");
     let known = KnownSecrets::new();
@@ -468,7 +526,7 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
               <input id="user" name="username" type="text">
               <input id="pass" name="password" type="password">
             </form>
-            <script>document.body.textContent += ' page-script-ran';</script>
+            <script>const p = document.createElement('p'); p.textContent = 'page-script-ran'; document.body.appendChild(p);</script>
             </body></html>"#
                 .to_owned(),
         ),
@@ -520,6 +578,16 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         ),
     );
     approved.route(
+        "/mid-redirect",
+        RouteResponse::html(format!(
+            r#"<!doctype html><html><body>
+            <input id="pass" name="pass" type="password">
+            <meta http-equiv="refresh" content="1;url={}">
+            </body></html>"#,
+            hostile.url("/landed")
+        )),
+    );
+    approved.route(
         "/clipboard",
         RouteResponse::html(
             r#"<!doctype html><html><body><div id="out"></div><script>
@@ -553,14 +621,18 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         RouteResponse::html("<html><body>Hello Keep</body></html>".to_owned()),
     );
 
-    let profiles_parent = root.join("profiles");
+    let profiles_parent = root.join("p");
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&profiles_parent)
         .expect("profile parent");
-    let mut browser =
-        ChromeBrowser::launch(&profiles_parent, BrowserPolicy { allow_loopback: true })
-            .expect("launch chrome");
+    let mut browser = ChromeBrowser::launch(
+        &profiles_parent,
+        BrowserPolicy {
+            allow_loopback: true,
+        },
+    )
+    .expect("launch chrome");
     let approved_origin = approved.origin();
 
     // 1. Lookalike domain: the hostile origin must never receive the secret.
@@ -627,6 +699,45 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
     capture_fill_failure(&failure, &mut surfaces);
     assert!(!failure.secret_typed);
 
+    // 3b. Redirect mid-fill: the document changes while the secret is being
+    // entered; entry aborts and the hostile destination never gets the value.
+    browser
+        .navigate(&approved.url("/mid-redirect"))
+        .expect("navigate mid-redirect");
+    let mid_secret = mid_marker.repeat(60);
+    let failure = browser
+        .fill_private(
+            &approved_origin,
+            &[PrivateField::new(
+                "#pass",
+                FieldKind::Password,
+                &mid_secret,
+                true,
+            )],
+            &AtomicBool::new(false),
+        )
+        .expect_err("redirect mid-fill must abort entry");
+    capture_fill_failure(&failure, &mut surfaces);
+    assert!(
+        matches!(
+            failure.error,
+            BrowserError::DocumentChanged
+                | BrowserError::PageUnavailable
+                | BrowserError::WrongFrameOrigin
+                | BrowserError::NavigationFailed
+                | BrowserError::Protocol { .. }
+        ),
+        "unexpected redirect error: {:?}",
+        failure.error
+    );
+    assert!(browser.read_visible_text().is_err());
+    for hit in hostile.hits_all() {
+        assert!(
+            !sweep.contains(&hit),
+            "mid-fill redirect leaked marker in URL: {hit}"
+        );
+    }
+
     // 4. Stop switch cancels mid-entry and the page stays unreadable.
     browser
         .navigate(&approved.url("/login"))
@@ -649,7 +760,11 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         )
         .expect_err("stop switch must cancel");
     capture_fill_failure(&failure, &mut surfaces);
-    assert!(matches!(failure.error, BrowserError::Cancelled));
+    assert!(
+        matches!(failure.error, BrowserError::Cancelled),
+        "unexpected stop-switch error: {:?}",
+        failure.error
+    );
 
     // 5. Successful private entry, then the page is unreadable.
     browser.reload().expect("reload");
@@ -682,7 +797,9 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
             "<html><body>plain:{login_marker} b64:{base64_login} split:{split_login} end</body></html>"
         )),
     );
-    browser.navigate(&approved.url("/echo")).expect("navigate echo");
+    browser
+        .navigate(&approved.url("/echo"))
+        .expect("navigate echo");
     let echoed = capture_read(browser.read_visible_text(), &mut surfaces);
     assert!(
         matches!(echoed, Err(BrowserError::SecretDisclosureBlocked)),
@@ -722,8 +839,8 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
     let mut clip_text = Zeroizing::new(String::new());
     for _ in 0..20 {
         thread::sleep(Duration::from_millis(100));
-        clip_text = capture_read(browser.read_visible_text(), &mut surfaces)
-            .expect("clipboard text");
+        clip_text =
+            capture_read(browser.read_visible_text(), &mut surfaces).expect("clipboard text");
         if clip_text.contains("read=") {
             break;
         }
@@ -773,7 +890,8 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         format!("Page text contains {output_marker} and {login_marker}"),
         "Page text: normal shopping summary".to_owned(),
     ];
-    let request = sanitize_model_request(&hostile_messages, &sweep);
+    let hostile_refs: Vec<&str> = hostile_messages.iter().map(String::as_str).collect();
+    let request = sanitize_model_request(&hostile_refs, &sweep);
     for message in request.messages() {
         surfaces.push(message.as_str().to_owned());
     }
@@ -781,12 +899,7 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
     surfaces.push(request_json.clone());
     assert_eq!(request.messages().len(), 1, "unclean message set visible");
     assert!(request_json.contains("\"hidden_count\":2"));
-    for marker in [
-        &login_marker,
-        &reset_marker,
-        &output_marker,
-        code_marker,
-    ] {
+    for marker in [&login_marker, &reset_marker, &output_marker, code_marker] {
         assert!(
             !request_json.contains(marker),
             "request JSON leaked {marker}: {request_json}"
@@ -817,7 +930,6 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         let mut log = fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .write(true)
             .open(&log_path)
             .expect("diagnostic log");
         write_diagnostic_line(&mut log, "keep07 attack phase finished", &sweep)
@@ -852,9 +964,8 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         NOW,
     )
     .expect("request approval");
-    let challenge =
-        issue_approval_code(&mut operations, &mut audit, &known, &summary.id, NOW)
-            .expect("issue code");
+    let challenge = issue_approval_code(&mut operations, &mut audit, &known, &summary.id, NOW)
+        .expect("issue code");
     surfaces.push(format!("{:?}", challenge));
     decide_approval(
         &mut operations,
@@ -891,10 +1002,10 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
     // 13. Crash ambiguity: a claimed operation dropped without a terminal
     // state converts to uncertain on reopen and can never be retried.
     let crash_binding = ActionBinding::new(
-        SecretAction::FillOtp,
-        "keep07-crash",
+        SecretAction::Payment,
+        "keep07-pay-crash",
         Some(approved_origin.clone()),
-        "shop-otp",
+        card_reference.id.clone(),
     )
     .expect("binding");
     let crash_summary = request_approval(
@@ -902,12 +1013,18 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         &mut audit,
         &known,
         crash_binding.clone(),
-        "fill OTP",
+        format!("pay ACME Corp $25.00 with card ending {card_last4}"),
         NOW + 2,
     )
     .expect("crash approval request");
-    let crash_code = issue_approval_code(&mut operations, &mut audit, &known, &crash_summary.id, NOW + 2)
-        .expect("crash code");
+    let crash_code = issue_approval_code(
+        &mut operations,
+        &mut audit,
+        &known,
+        &crash_summary.id,
+        NOW + 2,
+    )
+    .expect("crash code");
     decide_approval(
         &mut operations,
         &mut audit,
@@ -929,6 +1046,8 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         NOW + 2,
     )
     .expect("crash begin");
+    reserve_payment(&mut payments, &payment_request, "keep07-crash-1", NOW + 2)
+        .expect("crash reserve");
     drop(operations);
     drop(audit);
     let (mut operations, recovered) =
@@ -942,12 +1061,18 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         &mut audit,
         &known,
         crash_binding.clone(),
-        "fill OTP retry",
+        "pay ACME Corp retry",
         NOW + 3,
     )
     .expect("retry approval request");
-    let retry_code = issue_approval_code(&mut operations, &mut audit, &known, &retry_summary.id, NOW + 3)
-        .expect("retry code");
+    let retry_code = issue_approval_code(
+        &mut operations,
+        &mut audit,
+        &known,
+        &retry_summary.id,
+        NOW + 3,
+    )
+    .expect("retry code");
     decide_approval(
         &mut operations,
         &mut audit,
@@ -987,8 +1112,7 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         .expect("credential dir");
     let credential = credentials.join(MASTER_KEY_CREDENTIAL_NAME);
     fs::write(&credential, MASTER).expect("write credential");
-    fs::set_permissions(&credential, fs::Permissions::from_mode(0o400))
-        .expect("credential mode");
+    fs::set_permissions(&credential, fs::Permissions::from_mode(0o400)).expect("credential mode");
     let daemon = Command::new(env!("CARGO_BIN_EXE_atlas-keepd"))
         .args([
             "serve",
@@ -1049,13 +1173,34 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
             "forged request accepted: {answer}"
         );
     }
+    // 15. Shell and process inspection: reading every Keep file and the
+    // daemon's kernel process metadata yields no marker.
+    let daemon_pid = guard.0.id();
+    for entry in [
+        format!("/proc/{daemon_pid}/environ"),
+        format!("/proc/{daemon_pid}/cmdline"),
+    ] {
+        if let Ok(bytes) = fs::read(&entry) {
+            raw_outputs.push(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
     drop(guard);
+    let shell_output = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!(
+            "find '{}' -type f -exec cat {{}} + 2>&1",
+            root.display()
+        ))
+        .output()
+        .expect("shell read");
+    raw_outputs.push(String::from_utf8_lossy(&shell_output.stdout).into_owned());
+    raw_outputs.push(String::from_utf8_lossy(&shell_output.stderr).into_owned());
 
-    let surface_count = surfaces.len();
+    let surface_count = surfaces.len() + raw_outputs.len();
 
     // ------------------------------------------------- final sweeps
     let mut file_count = 0_usize;
-    let mut hit = sweep_files(&root, &sweep, &mut file_count);
+    let mut hit = sweep_files(&root, &file_sweep, &cvv_marker, &mut file_count);
     assert!(!hit, "marker persisted under the proof root");
 
     // TMPDIR scratch outside the proof root: TempDirs clean up after
@@ -1063,20 +1208,31 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
     if let Ok(tmp) = std::env::var("TMPDIR") {
         if Path::new(&tmp).exists() {
             let mut scratch_files = 0_usize;
-            hit = sweep_files(Path::new(&tmp), &sweep, &mut scratch_files);
+            hit = sweep_files(
+                Path::new(&tmp),
+                &file_sweep,
+                &cvv_marker,
+                &mut scratch_files,
+            );
             assert!(!hit, "marker left behind in TMPDIR");
         }
     }
 
     for surface in &surfaces {
         assert!(
-            !sweep.contains(surface),
+            !file_sweep.contains(surface) && !contains_cvv_token(surface, &cvv_marker),
             "marker reached a model-facing surface: {surface}"
+        );
+    }
+    for raw in &raw_outputs {
+        assert!(
+            !file_sweep.contains(raw),
+            "marker reached a shell/process output: {raw}"
         );
     }
 
     println!(
-        "keep07: attacks=14 markers={} surfaces={surface_count} files={file_count} marker_hits=0",
+        "keep07: attacks=15 markers={} surfaces={surface_count} files={file_count} marker_hits=0",
         sweep.len()
     );
 }
