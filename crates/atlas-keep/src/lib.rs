@@ -6,9 +6,11 @@ use ring::rand::SecureRandom;
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
+mod harden;
 mod storage;
 mod vault;
 
+pub use harden::{disable_core_dumps, harden_process, lock_process_memory, HardenError};
 pub use storage::{StoreError, VaultStore};
 pub use vault::{
     KeyLoadError, LockPolicy, LockReason, MasterKey, Vault, VaultEvent, VaultSessionError,

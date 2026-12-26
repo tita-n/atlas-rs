@@ -891,3 +891,20 @@ rejection, and debug redaction. Full workspace checks passed:
 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
 -> `passed=228 failed=0`. This does not complete the Keep service unit,
 recovery passphrase prompt, or full-vault rotation.
+
+## D050 — Keep process hardening with core-dump and memory-lock limits
+
+`atlas-keep::harden` uses safe `nix` wrappers (workspace `unsafe_code`
+forbids direct unsafe code): `disable_core_dumps` sets `RLIMIT_CORE` soft and
+hard limits to 0; `lock_process_memory` calls `mlockall` with `MCL_CURRENT |
+MCL_FUTURE`; `harden_process` applies both in order. The future service unit
+must also set `LimitCORE=0` and `LimitMEMLOCK=infinity` (or a bounded value
+sufficient for the process); these library calls fail closed with a typed
+`HardenError` rather than silently proceeding if the kernel refuses.
+
+The dedicated process test calls the functions and reads
+`getrlimit(RLIMIT_CORE)` and `/proc/self/status` `VmLck` to observe the applied
+limits. Full workspace checks passed: `cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings`, `cargo test` ->
+`passed=229 failed=0`. This is process hardening only; the Keep service unit
+and lock-event daemon wiring remain open.

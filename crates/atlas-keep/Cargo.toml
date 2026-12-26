@@ -11,7 +11,7 @@ workspace = true
 
 [dependencies]
 libc.workspace = true
-nix.workspace = true
+nix = { workspace = true, features = ["mman", "resource"] }
 ring.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
