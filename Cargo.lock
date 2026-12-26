@@ -195,8 +195,11 @@ dependencies = [
 name = "atlas-keep"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "nix",
  "ring",
  "serde_json",
+ "tempfile",
  "thiserror",
  "zeroize",
 ]

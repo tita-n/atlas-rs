@@ -6,6 +6,10 @@ use ring::rand::SecureRandom;
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
+mod storage;
+
+pub use storage::{StoreError, VaultStore};
+
 const RECOVERY_PBKDF2_ITERATIONS: u32 = 600_000;
 const RECOVERY_SALT_BYTES: usize = 16;
 const RECOVERY_NONCE_BYTES: usize = 12;

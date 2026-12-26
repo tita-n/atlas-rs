@@ -845,6 +845,8 @@ re-encrypt one record under the new master key/key ID; the old envelope remains
 unchanged until its caller commits the replacement. Transactional all-record
 rotation and retirement of old TPM credentials remain required. Both item and
 recovery envelopes have bounded, versioned binary encodings that reject
-truncation, trailing bytes and unsupported versions. Their wire format does
-not yet provide an atomic filesystem store or complete backup bundle. This
-decision does not authorize any privileged commands.
+truncation, trailing bytes and unsupported versions. `VaultStore` writes
+ciphertext-only files atomically under a UID-owned 0700 directory with 0600
+files, uses no-follow opens, and rejects symlinked or broadly accessible
+storage. It is a record/recovery-envelope store, not yet a complete encrypted
+backup bundle. This decision does not authorize any privileged commands.
