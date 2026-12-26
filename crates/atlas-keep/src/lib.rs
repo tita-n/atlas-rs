@@ -15,6 +15,7 @@ mod non_disclosure;
 mod operation;
 mod origin;
 mod paths;
+mod payment;
 mod secrets;
 mod storage;
 mod vault;
@@ -49,6 +50,10 @@ pub use operation::{
 };
 pub use origin::{Origin, OriginError};
 pub use paths::{KeepPaths, PathsError};
+pub use payment::{
+    prepare_payment, prompt_cvv, reserve_payment, PaymentEntry, PaymentError, PaymentLimits,
+    PaymentPlan, PaymentRequest, PaymentStore,
+};
 pub use secrets::{
     scrub_output, KnownSecrets, SecretError, SecretItem, SecretKind, SecretRef, SecretVault,
 };

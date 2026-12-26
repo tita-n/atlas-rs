@@ -1135,3 +1135,45 @@ Verification: `cargo test -p atlas-keep --test non_disclosure` 7 passed;
 including clipboard denial and the CDP allowlist); full workspace
 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
 `cargo test` -> `passed=271 failed=0`.
+
+## D056 — Keep payments: one-use approved flow, single-currency limits, prompt-only CVV, persistent stop switch
+
+Payments compose the existing typed one-use workflow rather than adding a
+parallel path. `prepare_payment` produces the exact `{payment, origin, card}`
+binding and the owner display; the owner issues a fresh six-digit code;
+`begin_operation` claims the one-use id; nothing is entered before that.
+
+- The "real domain" in the approval display is the browser's verified final
+  `Origin` (exact scheme/host/port through the KEEP-03 matcher), never a
+  merchant- or model-supplied string. The display is owner-facing and carries
+  merchant, domain, amount and card label plus last four digits — never the
+  card number or CVV.
+- Limits are single-currency (`PaymentLimits { currency, per_payment, monthly }`,
+  monthly at least per-payment, both bounded); payments in any other currency
+  are refused so limits cannot be bypassed by switching currencies, and every
+  payment fails closed until the owner sets limits.
+- Monthly enforcement counts a payment at `reserve_payment` time — after the
+  one-use operation is claimed, before any browser or secret access. A begun
+  payment that ends `not_entered` still consumes cap, so same-month retries
+  cannot slip past the monthly limit (conservative by design). Month windows
+  are calendar months computed from Unix seconds without a time crate.
+- CVV: `prompt_cvv` reads only from the owner's masked prompt, validates 3-4
+  ASCII digits into a zeroizing buffer, and has no storage path — no payment
+  struct, store file or socket route carries a CVV. Callers must register it
+  in `KnownSecrets` during page entry so page echoes are blocked, then drop it.
+- Stop switch: `stop_payments` persists a stopped flag; every
+  `prepare_payment` fails closed while stopped; only the owner-side
+  `resume_payments` clears it. The closed `KeepRequest` enum means no model
+  route can pay, set limits, stop or resume payments; forged routes fail
+  deserialization.
+- Payment policy and history files mirror the OperationStore discipline:
+  0700 directory, UID-owned 0600 files, atomic policy writes,
+  `O_APPEND|O_NOFOLLOW` history with fsync, and symlink/corruption/tamper
+  fail closed.
+- Amounts are minor units written with two-digit tail groups (`50_00` is
+  50.00); the digit-grouping clippy lint is explicitly allowed in the payment
+  module because that grouping is the decimal point.
+
+Verification: `cargo test -p atlas-keep --test payments` 7 passed; full
+workspace `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+`cargo test` -> `passed=278 failed=0`.

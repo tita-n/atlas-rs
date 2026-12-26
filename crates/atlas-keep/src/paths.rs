@@ -50,6 +50,10 @@ impl KeepPaths {
         self.state_dir.join("operations")
     }
 
+    pub fn payments_dir(&self) -> PathBuf {
+        self.state_dir.join("payments")
+    }
+
     pub fn audit_file(&self) -> PathBuf {
         self.state_dir.join("audit.log")
     }
