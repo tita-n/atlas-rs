@@ -1204,3 +1204,35 @@ scratch bind at `/tmp`, a cleared environment, and no host `tmp`/home access;
 after the test it sweeps the container's writable paths for every printed
 marker. Evidence is recorded in `docs/PROGRESS.md` (throwaway container, not a
 full VM).
+
+
+## D057 — KEEP-02 live TPM install and systemd ACL credential layout
+
+Live root provisioning was executed by the owner on the host with
+`sudo scripts/install-keep-system.sh titan`. systemd decrypted the TPM2-sealed
+credential and started `atlas-keepd` as the dedicated `atlas-keep` user with
+`--owner titan --allowed-agent-uid 1000 --initialize`; the service stayed
+`active (running)`, the socket `/run/atlas-keep/agent.sock` existed as
+`atlas-keep:atlas-keep`, and a peer-authenticated `{"operation":"status"}`
+request returned `ok:true` with `key_id:master-v1`, `locked:false`, and protocol
+version 1.
+
+The first live attempt failed with `systemd credential directory is not a
+private real directory`. systemd 262 creates the service credential directory
+root-owned mode `0550` and the credential file root-owned mode `0440`, using an
+ACL entry (visible in the group mask bits) to grant the unit user access;
+`MasterKey::load_systemd_credential` had required `mode & 0o077 == 0` and
+rejected that layout. The check now rejects group-write and all other-user bits
+for the directory (`mode & 0o027 != 0`) while still requiring root or unit-UID
+ownership and a real directory, and continues to reject group-write files. The
+regression test `systemd_acl_masked_credential_layout_is_accepted` accepts a
+`0550` directory with a `0440` file and rejects `0551`. This keeps fail-closed
+behavior for world-accessible or group-writable paths without breaking
+systemd's documented credential delivery.
+
+After the fix and release rebuild the install succeeded. Full workspace checks
+passed after the fix: `cargo fmt --check`, `cargo clippy --all-targets -- -D
+warnings`, `cargo test` -> `passed=280 failed=0`. The owner then ran the undo
+block supplied with the install instructions; the unit, binary, config, state,
+and runtime dirs were removed, so the live service is intentionally not left
+running.
