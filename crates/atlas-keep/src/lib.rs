@@ -223,6 +223,21 @@ pub fn decrypt(
     Ok(Zeroizing::new(plaintext))
 }
 
+/// Re-encrypts one record under a new master key and key identifier.
+///
+/// The old envelope is left untouched. The caller must persist the returned
+/// envelope atomically and retain the old key until every record has rotated.
+pub fn rotate_envelope(
+    old_master_key: &[u8],
+    new_master_key: &[u8],
+    new_key_id: impl Into<String>,
+    context: &VaultContext,
+    envelope: &EncryptedEnvelope,
+) -> Result<EncryptedEnvelope, VaultError> {
+    let plaintext = decrypt(old_master_key, &envelope.key_id, context, envelope)?;
+    encrypt(new_master_key, new_key_id, context, &plaintext)
+}
+
 /// Wraps a vault master key using a passphrase-derived AES-256-GCM key.
 ///
 /// The resulting recovery envelope is independent of TPM state. Callers must

@@ -840,5 +840,8 @@ with a random 12-byte nonce. Owner/record/purpose context is authenticated as
 AEAD associated data; wrong passphrase, context mismatch or tampering fails
 closed. A test-only master key encrypted a test-only vault record, then the
 record was opened using the passphrase-recovered key, modeling an unavailable
-TPM. The primitive has no persistence or service integration yet, and this
-decision does not authorize any privileged commands.
+TPM. `rotate_envelope` uses a zeroizing plaintext result to decrypt and
+re-encrypt one record under the new master key/key ID; the old envelope remains
+unchanged until its caller commits the replacement. Transactional all-record
+rotation and retirement of old TPM credentials remain required. This decision
+does not authorize any privileged commands.

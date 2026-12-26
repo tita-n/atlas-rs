@@ -1,5 +1,6 @@
 use atlas_keep::{
-    decrypt, encrypt, open_recovery_key, seal_recovery_key, VaultContext, VaultError,
+    decrypt, encrypt, open_recovery_key, rotate_envelope, seal_recovery_key, VaultContext,
+    VaultError,
 };
 
 fn context(owner: &str, record: &str, purpose: &str) -> VaultContext {
@@ -148,6 +149,37 @@ fn passphrase_recovery_rejects_wrong_passphrase_context_and_tampering() {
             &recovery
         )
         .err(),
+        Some(VaultError::AuthenticationFailed)
+    );
+}
+
+#[test]
+fn rotation_reencrypts_record_under_new_master_key_and_key_id() {
+    let old_master = [0x21; 32];
+    let new_master = [0x92; 32];
+    let context = context("atlas-user", "credential-rotation-test", "login-password");
+    let value = b"KEEP-ROTATION-TEST-DATA-NOT-A-REAL-SECRET";
+    let old_envelope =
+        encrypt(&old_master, "master-v1", &context, value).expect("encrypt under old key");
+
+    let rotated = rotate_envelope(
+        &old_master,
+        &new_master,
+        "master-v2",
+        &context,
+        &old_envelope,
+    )
+    .expect("rotate encrypted record");
+
+    assert_eq!(rotated.key_id(), "master-v2");
+    assert_eq!(
+        decrypt(&new_master, "master-v2", &context, &rotated)
+            .expect("new key decrypts rotated record")
+            .as_slice(),
+        value
+    );
+    assert_eq!(
+        decrypt(&old_master, "master-v1", &context, &rotated).err(),
         Some(VaultError::AuthenticationFailed)
     );
 }
