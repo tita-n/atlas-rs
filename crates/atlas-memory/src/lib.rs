@@ -7,8 +7,9 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 mod memory;
 pub use memory::{
-    fact_quote_supported_by, parse_fact_extraction, Fact, FactCandidate, FactExtractor,
-    MessageRole, StoredMessage,
+    build_memory_system_prompt, derive_trigger_terms, fact_quote_supported_by,
+    parse_correction_extraction, parse_fact_extraction, Correction, CorrectionCandidate,
+    CorrectionExtractor, Fact, FactCandidate, FactExtractor, MessageRole, StoredMessage,
 };
 
 pub const SCHEMA_VERSION: u32 = 3;
@@ -435,8 +436,10 @@ pub enum MemoryError {
     QuoteSourceMissing { id: i64 },
     #[error("fact quote source message {id} is not a user message")]
     QuoteSourceNotUser { id: i64 },
-    #[error("fact quote does not occur in the user's message")]
+    #[error("quote does not occur in the user's message")]
     QuoteNotInUserText,
+    #[error("invalid correction: {reason}")]
+    InvalidCorrection { reason: &'static str },
     #[error("memory extraction request failed: {0}")]
     Extraction(String),
 }

@@ -514,3 +514,525 @@ impl FactExtractor {
         db.store_fact_candidates(user_message_id, &candidates)
     }
 }
+
+const CORRECTION_EXTRACTION_PROMPT: &str = "You spot standing corrections a user makes to an assistant. Return a correction only when the user tells the assistant to stop, change, or always do something a particular way. Write each as an instruction for the assistant, in the second person, such as \"Never abbreviate the project name agora\". Give short trigger terms that mark when it applies. If the user is not correcting the assistant, return an empty list. Reply with JSON only: {\"corrections\":[{\"instruction\":\"...\",\"triggerTerms\":[\"...\"]}]}. Output ONLY a JSON object as plain text. Do not call any tools.";
+
+const STOP_WORDS: &[&str] = &[
+    "a", "an", "the", "and", "or", "but", "if", "then", "than", "that", "this", "these", "those",
+    "is", "are", "was", "were", "be", "been", "to", "of", "in", "on", "at", "for", "with", "from",
+    "by", "as", "it", "its", "i", "me", "my", "you", "your", "we", "our", "do", "does", "did",
+    "not", "no", "so", "up", "out", "about", "into", "over", "just", "like",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Correction {
+    pub id: i64,
+    pub original: String,
+    pub correction: String,
+    pub quote: String,
+    pub trigger_terms: Vec<String>,
+    pub source_message_id: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorrectionCandidate {
+    pub instruction: String,
+    pub trigger_terms: Vec<String>,
+}
+
+/// Extracts lowercase relevance terms from text, dropping stop words and
+/// short noise.
+pub fn derive_trigger_terms(text: &str, limit: usize) -> Vec<String> {
+    let mut terms = Vec::new();
+    for raw in text
+        .to_lowercase()
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+    {
+        let term = raw.trim_matches(['.', '\'', '-']);
+        if term.chars().count() < 3 || STOP_WORDS.contains(&term) {
+            continue;
+        }
+        if terms.iter().any(|existing| existing == term) {
+            continue;
+        }
+        terms.push(term.to_owned());
+        if terms.len() >= limit {
+            break;
+        }
+    }
+    terms
+}
+
+/// Parses the correction extractor's narrow JSON response.
+pub fn parse_correction_extraction(text: &str) -> Vec<CorrectionCandidate> {
+    let trimmed = text.trim();
+    let Some(start) = trimmed.find('{') else {
+        return Vec::new();
+    };
+    let Some(end) = trimmed.rfind('}') else {
+        return Vec::new();
+    };
+    if end <= start {
+        return Vec::new();
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&trimmed[start..=end]) else {
+        return Vec::new();
+    };
+    let Some(corrections) = value
+        .get("corrections")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut candidates = Vec::new();
+    for correction in corrections.iter().take(3) {
+        let Some(instruction) = correction
+            .get("instruction")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+        else {
+            continue;
+        };
+        if instruction.len() < 3 || instruction.len() > 1000 {
+            continue;
+        }
+        let mut terms = Vec::new();
+        if let Some(values) = correction
+            .get("triggerTerms")
+            .and_then(serde_json::Value::as_array)
+        {
+            for term in values.iter().take(12) {
+                let Some(term) = term.as_str().map(str::trim) else {
+                    continue;
+                };
+                if term.len() < 2 || term.len() > 40 {
+                    continue;
+                }
+                let term = term.to_lowercase();
+                if !terms.contains(&term) {
+                    terms.push(term);
+                }
+            }
+        }
+        candidates.push(CorrectionCandidate {
+            instruction: instruction.to_owned(),
+            trigger_terms: terms,
+        });
+    }
+    candidates
+}
+
+impl Database {
+    pub fn store_correction(
+        &self,
+        original: &str,
+        correction: &str,
+        quote: &str,
+        source_message_id: i64,
+    ) -> Result<Correction, MemoryError> {
+        let terms = derive_trigger_terms(correction, 12);
+        self.store_correction_with_terms(original, correction, quote, &terms, source_message_id)
+    }
+
+    pub fn store_correction_with_terms(
+        &self,
+        original: &str,
+        correction: &str,
+        quote: &str,
+        trigger_terms: &[String],
+        source_message_id: i64,
+    ) -> Result<Correction, MemoryError> {
+        let original = original.trim();
+        let correction = correction.trim();
+        let quote = quote.trim();
+        validate_correction_fields(original, correction, quote)?;
+        let source =
+            self.message_by_id(source_message_id)?
+                .ok_or(MemoryError::QuoteSourceMissing {
+                    id: source_message_id,
+                })?;
+        if source.role != MessageRole::User {
+            return Err(MemoryError::QuoteSourceNotUser {
+                id: source_message_id,
+            });
+        }
+        if !fact_quote_supported_by(&source.content, quote) {
+            return Err(MemoryError::QuoteNotInUserText);
+        }
+        let terms = normalized_terms(trigger_terms, correction);
+        self.conn.execute(
+            "INSERT INTO corrections
+                (original, correction, quote, created_at, updated_at, trigger_terms, source_message_id)
+             VALUES (?1, ?2, ?3, CAST(strftime('%s', 'now') AS INTEGER),
+                     CAST(strftime('%s', 'now') AS INTEGER), ?4, ?5)",
+            params![original, correction, quote, terms.join(" "), source_message_id],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.correction_by_id(id)?
+            .ok_or(MemoryError::InvalidCorrection {
+                reason: "correction row disappeared after insert",
+            })
+    }
+
+    pub fn store_correction_candidates(
+        &self,
+        source_message_id: i64,
+        assistant_content: &str,
+        candidates: &[CorrectionCandidate],
+    ) -> Result<Vec<Correction>, MemoryError> {
+        let source =
+            self.message_by_id(source_message_id)?
+                .ok_or(MemoryError::QuoteSourceMissing {
+                    id: source_message_id,
+                })?;
+        if source.role != MessageRole::User {
+            return Err(MemoryError::QuoteSourceNotUser {
+                id: source_message_id,
+            });
+        }
+        let original = assistant_content.trim();
+        let original = if original.is_empty() {
+            "assistant reply"
+        } else {
+            original
+        };
+        let mut stored = Vec::new();
+        for candidate in candidates {
+            let instruction = candidate.instruction.trim();
+            if validate_correction_fields(original, instruction, &source.content).is_err() {
+                continue;
+            }
+            let correction = self.store_correction_with_terms(
+                original,
+                instruction,
+                &source.content,
+                &candidate.trigger_terms,
+                source_message_id,
+            )?;
+            stored.push(correction);
+        }
+        Ok(stored)
+    }
+
+    pub fn correction_by_id(&self, id: i64) -> Result<Option<Correction>, MemoryError> {
+        self.conn
+            .query_row(
+                "SELECT id, original, correction, quote, trigger_terms,
+                        source_message_id, created_at, updated_at
+                 FROM corrections WHERE id = ?1",
+                params![id],
+                correction_from_row,
+            )
+            .optional()
+            .map_err(MemoryError::from)
+    }
+
+    pub fn list_corrections(&self) -> Result<Vec<Correction>, MemoryError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, original, correction, quote, trigger_terms,
+                    source_message_id, created_at, updated_at
+             FROM corrections ORDER BY id DESC",
+        )?;
+        let rows = statement.query_map([], correction_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(MemoryError::from)
+    }
+
+    pub fn update_correction(
+        &self,
+        id: i64,
+        correction: &str,
+    ) -> Result<Option<Correction>, MemoryError> {
+        let correction = correction.trim();
+        if correction.is_empty() || correction.len() > MAX_FACT_VALUE_BYTES {
+            return Err(MemoryError::InvalidCorrection {
+                reason: "correction must be 1..=1000 bytes",
+            });
+        }
+        let terms = derive_trigger_terms(correction, 12);
+        let updated = self.conn.execute(
+            "UPDATE corrections
+             SET correction = ?2, trigger_terms = ?3,
+                 updated_at = CAST(strftime('%s', 'now') AS INTEGER)
+             WHERE id = ?1",
+            params![id, correction, terms.join(" ")],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        self.correction_by_id(id)
+    }
+
+    pub fn delete_correction(&self, id: i64) -> Result<bool, MemoryError> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM corrections WHERE id = ?1", params![id])?
+            > 0)
+    }
+
+    /// Standing corrections whose trigger terms overlap the message, most
+    /// relevant first. Unrelated corrections are not injected.
+    pub fn relevant_corrections(
+        &self,
+        message: &str,
+        limit: usize,
+    ) -> Result<Vec<Correction>, MemoryError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let message_terms = derive_trigger_terms(message, 60)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut scored = self
+            .list_corrections()?
+            .into_iter()
+            .map(|correction| {
+                let score = correction
+                    .trigger_terms
+                    .iter()
+                    .filter(|term| message_terms.contains(*term))
+                    .count();
+                (score, correction)
+            })
+            .filter(|(score, _)| *score > 0)
+            .collect::<Vec<_>>();
+        scored.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then_with(|| right.1.id.cmp(&left.1.id))
+        });
+        Ok(scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, correction)| correction)
+            .collect())
+    }
+
+    /// Facts relevant to the message, plus a few most recent facts so a short
+    /// follow-up still sees recently established context.
+    pub fn relevant_facts(&self, message: &str, limit: usize) -> Result<Vec<Fact>, MemoryError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let message_terms = derive_trigger_terms(message, 60)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        let facts = self.list_facts()?;
+        let mut matched = Vec::new();
+        let mut unmatched = Vec::new();
+        for fact in facts {
+            let fact_terms = derive_trigger_terms(&fact.value, 40);
+            let score = fact_terms
+                .iter()
+                .filter(|term| message_terms.contains(*term))
+                .count();
+            if score > 0 {
+                matched.push((score, fact));
+            } else {
+                unmatched.push(fact);
+            }
+        }
+        matched.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then_with(|| right.1.updated_at.cmp(&left.1.updated_at))
+                .then_with(|| right.1.id.cmp(&left.1.id))
+        });
+        unmatched.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| right.id.cmp(&left.id))
+        });
+        let always_recent = 3.min(limit);
+        let mut selected = matched
+            .into_iter()
+            .map(|(_, fact)| fact)
+            .collect::<Vec<_>>();
+        selected.truncate(limit);
+        for fact in unmatched.into_iter().take(always_recent) {
+            if selected.len() >= limit {
+                break;
+            }
+            selected.push(fact);
+        }
+        Ok(selected)
+    }
+
+    /// Builds the model-facing system prompt with the editable personality,
+    /// relevant standing corrections, and relevant facts.
+    pub fn prepare_turn_prompt(
+        &self,
+        personality: &str,
+        user_message: &str,
+    ) -> Result<String, MemoryError> {
+        let corrections = self.relevant_corrections(user_message, 8)?;
+        let facts = self.relevant_facts(user_message, 8)?;
+        Ok(build_memory_system_prompt(
+            personality,
+            &corrections,
+            &facts,
+        ))
+    }
+}
+
+fn validate_correction_fields(
+    original: &str,
+    correction: &str,
+    quote: &str,
+) -> Result<(), MemoryError> {
+    if original.is_empty() || original.len() > MAX_FACT_VALUE_BYTES {
+        return Err(MemoryError::InvalidCorrection {
+            reason: "correction original must be 1..=1000 bytes",
+        });
+    }
+    if correction.is_empty() || correction.len() > MAX_FACT_VALUE_BYTES {
+        return Err(MemoryError::InvalidCorrection {
+            reason: "correction must be 1..=1000 bytes",
+        });
+    }
+    if quote.is_empty() || quote.len() > MAX_FACT_QUOTE_BYTES {
+        return Err(MemoryError::InvalidCorrection {
+            reason: "correction quote must be 1..=1000 bytes",
+        });
+    }
+    Ok(())
+}
+
+fn normalized_terms(trigger_terms: &[String], correction: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    for term in trigger_terms {
+        let term = term.trim().to_lowercase();
+        if term.is_empty() || term.len() > 40 || terms.contains(&term) {
+            continue;
+        }
+        terms.push(term);
+        if terms.len() >= 12 {
+            break;
+        }
+    }
+    if terms.is_empty() {
+        derive_trigger_terms(correction, 12)
+    } else {
+        terms
+    }
+}
+
+fn correction_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Correction> {
+    let terms: String = row.get(4)?;
+    Ok(Correction {
+        id: row.get(0)?,
+        original: row.get(1)?,
+        correction: row.get(2)?,
+        quote: row.get(3)?,
+        trigger_terms: terms
+            .split_whitespace()
+            .filter(|term| !term.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        source_message_id: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+/// Assembles the system prompt from the editable personality plus only the
+/// relevant corrections and facts selected for this turn.
+pub fn build_memory_system_prompt(
+    personality: &str,
+    corrections: &[Correction],
+    facts: &[Fact],
+) -> String {
+    let mut parts = vec![personality.trim().to_owned()];
+    if !corrections.is_empty() {
+        let mut section = String::from("Corrections you must follow:");
+        for correction in corrections {
+            section.push_str("\n- ");
+            section.push_str(correction.correction.trim());
+        }
+        parts.push(section);
+    }
+    if !facts.is_empty() {
+        let mut section = String::from("Known facts about the user:");
+        for fact in facts {
+            section.push_str("\n- [");
+            section.push_str(fact.key.trim());
+            section.push_str("] ");
+            section.push_str(fact.value.trim());
+        }
+        parts.push(section);
+    }
+    parts
+        .into_iter()
+        .filter(|part| !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Conservative provider-backed correction extractor. It asks for standing
+/// instructions in a narrow JSON format and stores them only against a real
+/// persisted user message.
+pub struct CorrectionExtractor {
+    provider: Arc<dyn Provider>,
+    model: String,
+    max_tokens: u32,
+}
+
+impl CorrectionExtractor {
+    pub fn new(provider: Arc<dyn Provider>, model: impl Into<String>) -> Self {
+        Self {
+            provider,
+            model: model.into(),
+            max_tokens: 1200,
+        }
+    }
+
+    pub async fn extract_and_store(
+        &self,
+        db: &Database,
+        user_message_id: i64,
+        assistant_content: &str,
+    ) -> Result<Vec<Correction>, MemoryError> {
+        let message =
+            db.message_by_id(user_message_id)?
+                .ok_or(MemoryError::QuoteSourceMissing {
+                    id: user_message_id,
+                })?;
+        if message.role != MessageRole::User {
+            return Err(MemoryError::QuoteSourceNotUser {
+                id: user_message_id,
+            });
+        }
+        if message.content.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let request = CompletionRequest {
+            model: self.model.clone(),
+            messages: vec![
+                LlmMessage::text(LlmRole::System, CORRECTION_EXTRACTION_PROMPT),
+                LlmMessage::text(
+                    LlmRole::User,
+                    format!(
+                        "Assistant said:\n{}\n\nUser then said:\n{}",
+                        assistant_content.chars().take(800).collect::<String>(),
+                        message.content.chars().take(800).collect::<String>()
+                    ),
+                ),
+            ],
+            max_tokens: Some(self.max_tokens),
+            temperature: Some(0.0),
+            tools: Vec::new(),
+        };
+        let response = self
+            .provider
+            .complete_with_cancel(request, CancellationToken::new())
+            .await
+            .map_err(|error| MemoryError::Extraction(error.to_string()))?;
+        let candidates = parse_correction_extraction(&response.content);
+        db.store_correction_candidates(user_message_id, assistant_content, &candidates)
+    }
+}

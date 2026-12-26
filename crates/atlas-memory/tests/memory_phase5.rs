@@ -7,8 +7,8 @@ use atlas_llm::{
     ProviderError, ProviderStream,
 };
 use atlas_memory::{
-    fact_quote_supported_by, parse_fact_extraction, Database, FactExtractor, MemoryError,
-    MessageRole,
+    derive_trigger_terms, fact_quote_supported_by, parse_correction_extraction,
+    parse_fact_extraction, CorrectionExtractor, Database, FactExtractor, MemoryError, MessageRole,
 };
 use rusqlite::Connection;
 
@@ -237,4 +237,96 @@ async fn fact_extractor_stores_supported_fact_and_dedupes() {
         .expect("second extraction");
     assert!(second.is_empty(), "duplicate fact must not be stored");
     assert_eq!(db.list_facts().expect("facts").len(), 1);
+}
+
+#[tokio::test]
+async fn correction_is_injected_when_relevant_and_holds_after_restart() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let db_path = root.path().join("atlas.db");
+    let correction_id = {
+        let db = Database::open(&db_path).expect("database");
+        let user = db
+            .append_message(
+                MessageRole::User,
+                "No, never abbreviate the project name agora. Write it out.",
+                None,
+            )
+            .expect("user message");
+        let correction = db
+            .store_correction(
+                "assistant abbreviated agora",
+                "Never abbreviate the project name agora",
+                "never abbreviate the project name agora",
+                user.id,
+            )
+            .expect("store correction");
+        assert!(correction.trigger_terms.contains(&"abbreviate".to_owned()));
+        assert!(correction.trigger_terms.contains(&"agora".to_owned()));
+
+        let relevant = db
+            .relevant_corrections("What is the agora project status?", 8)
+            .expect("relevant corrections");
+        assert_eq!(relevant.len(), 1);
+        assert_eq!(relevant[0].id, correction.id);
+        assert!(db
+            .relevant_corrections("What is the weather?", 8)
+            .expect("unrelated corrections")
+            .is_empty());
+        let prompt = db
+            .prepare_turn_prompt("You are Atlas.", "What is the agora project status?")
+            .expect("turn prompt");
+        assert!(prompt.contains("Corrections you must follow:"));
+        assert!(prompt.contains("Never abbreviate the project name agora"));
+        let unrelated = db
+            .prepare_turn_prompt("You are Atlas.", "What is the weather?")
+            .expect("unrelated prompt");
+        assert!(!unrelated.contains("Never abbreviate the project name agora"));
+        correction.id
+    };
+
+    // Restart: reopen the database, rebuild the prompt, and the correction is
+    // still injected for a relevant turn.
+    let reopened = Database::open(&db_path).expect("reopen database");
+    let corrections = reopened.list_corrections().expect("list corrections");
+    assert_eq!(corrections.len(), 1);
+    assert_eq!(corrections[0].id, correction_id);
+    let prompt = reopened
+        .prepare_turn_prompt("You are Atlas.", "Tell me about the agora project")
+        .expect("prompt after restart");
+    assert!(prompt.contains("Never abbreviate the project name agora"));
+
+    assert!(derive_trigger_terms("The and of", 12).is_empty());
+    assert!(parse_correction_extraction("not json").is_empty());
+}
+
+#[tokio::test]
+async fn correction_extractor_stores_a_standing_instruction() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(&root.path().join("atlas.db")).expect("database");
+    let user = db
+        .append_message(
+            MessageRole::User,
+            "No, never abbreviate the project name agora.",
+            None,
+        )
+        .expect("user message");
+    let provider = Arc::new(ScriptedProvider::new([
+        r#"{"corrections":[{"instruction":"Never abbreviate the project name agora","triggerTerms":["agora","project"]}]}"#,
+    ]));
+    let extractor = CorrectionExtractor::new(provider, "stub");
+    let stored = extractor
+        .extract_and_store(&db, user.id, "I abbreviated it to AG.")
+        .await
+        .expect("extract correction");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(
+        stored[0].correction,
+        "Never abbreviate the project name agora"
+    );
+    assert_eq!(
+        stored[0].trigger_terms,
+        vec!["agora".to_owned(), "project".to_owned()]
+    );
+    assert_eq!(stored[0].original, "I abbreviated it to AG.");
+    assert_eq!(stored[0].source_message_id, Some(user.id));
 }
