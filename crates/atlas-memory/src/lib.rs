@@ -6,9 +6,12 @@ use atlas_core::paths::{ensure_private_file, PathError};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 mod memory;
-pub use memory::{MessageRole, StoredMessage};
+pub use memory::{
+    fact_quote_supported_by, parse_fact_extraction, Fact, FactCandidate, FactExtractor,
+    MessageRole, StoredMessage,
+};
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 pub const REQUIRED_TABLES: [&str; 10] = [
     "messages",
@@ -36,6 +39,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 2,
         sql: include_str!("../migrations/0002_broker_consumption.sql"),
+    },
+    Migration {
+        version: 3,
+        sql: include_str!("../migrations/0003_memory_personality.sql"),
     },
 ];
 
@@ -422,6 +429,16 @@ pub enum MemoryError {
     InvalidMessage { reason: &'static str },
     #[error("message row {id} disappeared after insert")]
     MissingMessage { id: i64 },
+    #[error("invalid fact: {reason}")]
+    InvalidFact { reason: &'static str },
+    #[error("fact quote source message {id} does not exist")]
+    QuoteSourceMissing { id: i64 },
+    #[error("fact quote source message {id} is not a user message")]
+    QuoteSourceNotUser { id: i64 },
+    #[error("fact quote does not occur in the user's message")]
+    QuoteNotInUserText,
+    #[error("memory extraction request failed: {0}")]
+    Extraction(String),
 }
 
 #[cfg(test)]

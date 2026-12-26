@@ -26,7 +26,7 @@ fn opens_private_database_and_applies_initial_migration() {
 
     let db = Database::open(&db_path).expect("database opens");
     assert_eq!(db.schema_version().expect("version"), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 2);
+    assert_eq!(SCHEMA_VERSION, 3);
 
     let mode = fs::metadata(&db_path)
         .expect("database metadata")

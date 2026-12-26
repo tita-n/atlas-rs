@@ -1,5 +1,68 @@
-use atlas_memory::{Database, MemoryError, MessageRole};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use atlas_llm::{
+    CancellationToken, CompletionRequest, CompletionResponse, FinishReason, Provider,
+    ProviderError, ProviderStream,
+};
+use atlas_memory::{
+    fact_quote_supported_by, parse_fact_extraction, Database, FactExtractor, MemoryError,
+    MessageRole,
+};
 use rusqlite::Connection;
+
+#[derive(Clone)]
+struct ScriptedProvider {
+    replies: Arc<Mutex<VecDeque<String>>>,
+    requests: Arc<Mutex<Vec<CompletionRequest>>>,
+}
+
+impl ScriptedProvider {
+    fn new(replies: impl IntoIterator<Item = &'static str>) -> Self {
+        Self {
+            replies: Arc::new(Mutex::new(replies.into_iter().map(str::to_owned).collect())),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for ScriptedProvider {
+    fn id(&self) -> &'static str {
+        "scripted"
+    }
+
+    async fn complete_with_cancel(
+        &self,
+        request: CompletionRequest,
+        _cancel: CancellationToken,
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.requests.lock().expect("requests").push(request);
+        let content = self
+            .replies
+            .lock()
+            .expect("replies")
+            .pop_front()
+            .ok_or_else(|| ProviderError::InvalidConfig("script exhausted".to_owned()))?;
+        Ok(CompletionResponse {
+            content,
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            finish_reason: FinishReason::Stop,
+        })
+    }
+
+    async fn stream_with_cancel(
+        &self,
+        _request: CompletionRequest,
+        _cancel: CancellationToken,
+    ) -> Result<ProviderStream, ProviderError> {
+        Err(ProviderError::InvalidConfig(
+            "streaming is not used by memory tests".to_owned(),
+        ))
+    }
+}
 
 #[test]
 fn continuous_conversation_persists_across_restart_without_sessions() {
@@ -56,4 +119,122 @@ fn continuous_conversation_persists_across_restart_without_sessions() {
         !columns.iter().any(|name| name.contains("session")),
         "messages must not be partitioned by sessions: {columns:?}"
     );
+}
+
+#[test]
+fn fact_quote_must_exist_in_the_user_message_and_source_must_be_user() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(&root.path().join("atlas.db")).expect("database");
+    let user = db
+        .append_message(
+            MessageRole::User,
+            "Hi, my name is Sam and I prefer short answers.",
+            None,
+        )
+        .expect("user message");
+    let assistant = db
+        .append_message(MessageRole::Assistant, "Nice to meet you, Sam.", None)
+        .expect("assistant message");
+
+    assert!(fact_quote_supported_by(
+        "Hi my name is Sam",
+        "My  Name IS Sam"
+    ));
+    assert!(!fact_quote_supported_by("Say OK.", "OK"));
+    assert!(!fact_quote_supported_by("Say OK.", ""));
+    assert!(!fact_quote_supported_by(
+        "Say OK.",
+        "I have a parrot named Ratchet"
+    ));
+    assert!(parse_fact_extraction("not json").is_empty());
+    let parsed = parse_fact_extraction(
+        "```json\n{\"facts\":[{\"content\":\"I live in Berlin.\",\"category\":\"identity\",\"quote\":\"i live in berlin\"}]}\n```",
+    );
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].key, "identity");
+    assert_eq!(parsed[0].value, "I live in Berlin.");
+    assert_eq!(parsed[0].quote, "i live in berlin");
+
+    let stored = db
+        .store_fact("name", "User is called Sam", "my name is Sam", user.id)
+        .expect("supported quote stores");
+    assert_eq!(stored.source_message_id, Some(user.id));
+    assert_eq!(db.list_facts().expect("facts"), vec![stored]);
+
+    assert!(matches!(
+        db.store_fact("pet", "User has a parrot", "I have a parrot", user.id),
+        Err(MemoryError::QuoteNotInUserText)
+    ));
+    assert!(matches!(
+        db.store_fact("name", "User is called Sam", "my name is Sam", assistant.id),
+        Err(MemoryError::QuoteSourceNotUser { .. })
+    ));
+    assert!(matches!(
+        db.store_fact("name", "User is called Sam", "my name is Sam", 999_999),
+        Err(MemoryError::QuoteSourceMissing { .. })
+    ));
+    assert!(matches!(
+        db.store_fact("name", "User is called Sam", "  ", user.id),
+        Err(MemoryError::InvalidFact { .. })
+    ));
+}
+
+#[tokio::test]
+async fn say_ok_stores_zero_facts_even_when_model_invents_them() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(&root.path().join("atlas.db")).expect("database");
+    let user = db
+        .append_message(MessageRole::User, "Say OK.", None)
+        .expect("user message");
+    let provider = Arc::new(ScriptedProvider::new([
+        r#"{"facts":[{"content":"user has a pet parrot named Ricochet"},{"content":"user owns a dog"},{"content":"user runs an RTX 4090"},{"content":"user prefers vim over emacs"},{"content":"user speaks German"}]}"#,
+        r#"{"facts":[{"content":"user has a parrot","quote":"i have a parrot named ratchet"}]}"#,
+        r#"{"facts":[{"content":"user said OK","quote":"OK"}]}"#,
+    ]));
+    let extractor = FactExtractor::new(provider.clone(), "stub");
+
+    for _ in 0..3 {
+        let stored = extractor
+            .extract_and_store(&db, user.id, "OK")
+            .await
+            .expect("extraction does not fail");
+        assert!(
+            stored.is_empty(),
+            "invented facts must be rejected: {stored:?}"
+        );
+    }
+    assert!(db.list_facts().expect("facts").is_empty());
+    assert_eq!(provider.requests.lock().expect("requests").len(), 3);
+}
+
+#[tokio::test]
+async fn fact_extractor_stores_supported_fact_and_dedupes() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(&root.path().join("atlas.db")).expect("database");
+    let user = db
+        .append_message(
+            MessageRole::User,
+            "Hi, my name is Sam and I'm a machinist",
+            None,
+        )
+        .expect("user message");
+    let reply = r#"{"facts":[{"content":"User is called Sam","category":"identity","quote":"my name is Sam"}]}"#;
+    let provider = Arc::new(ScriptedProvider::new([reply, reply]));
+    let extractor = FactExtractor::new(provider, "stub");
+
+    let first = extractor
+        .extract_and_store(&db, user.id, "Nice to meet you Sam.")
+        .await
+        .expect("first extraction");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].key, "identity");
+    assert_eq!(first[0].value, "User is called Sam");
+    assert_eq!(first[0].quote, "my name is Sam");
+
+    let second = extractor
+        .extract_and_store(&db, user.id, "Nice to meet you Sam.")
+        .await
+        .expect("second extraction");
+    assert!(second.is_empty(), "duplicate fact must not be stored");
+    assert_eq!(db.list_facts().expect("facts").len(), 1);
 }
