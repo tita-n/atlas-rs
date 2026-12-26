@@ -9,13 +9,22 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[[bin]]
+name = "atlas-keepd"
+path = "src/main.rs"
+
 [dependencies]
+futures-util.workspace = true
 libc.workspace = true
-nix = { workspace = true, features = ["fs", "mman", "resource"] }
+nix = { workspace = true, features = ["fs", "mman", "resource", "socket"] }
 ring.workspace = true
+rpassword.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-serde_json.workspace = true

@@ -937,3 +937,58 @@ locked-session refusal. Full workspace checks passed: `cargo fmt --check`,
 `cargo clippy --all-targets -- -D warnings`, `cargo test` ->
 `passed=233 failed=0`. TPM service provisioning and recovery-prompt failover
 remain open.
+
+
+## D052 — Keep daemon, systemd TPM credential unit, failover prompt, and lock wiring
+
+`atlas-keep` provides the `atlas-keepd` binary and a private state/runtime
+layout under `KeepPaths` (`vault`, reserved `operations`, and `audit.log`).
+The daemon runs as the dedicated `atlas-keep` user/group; its state root is a
+real UID-owned `0700` directory, and the systemd unit declares
+`User=atlas-keep`, `Group=atlas-keep`, `StateDirectory=atlas-keep` mode `0700`,
+`RuntimeDirectory=atlas-keep` mode `0711`, and `UMask=0077`. The agent-facing
+Unix socket is mode `0666` inside the non-writable runtime directory, and
+every connection is rejected unless Linux `SO_PEERCRED` reports the configured
+`allowed_agent_uid`. The exposed request enum currently contains only
+`Status`; there is no `get_secret` or unlock route. Status responses carry protocol
+version, locked state, lock reason, and key ID only.
+
+`packaging/systemd/atlas-keep.service` uses system-manager
+`LoadCredentialEncrypted=atlas-keep-master-key:/etc/atlas-keep/master-key.cred`
+so PID 1 decrypts the TPM2-sealed credential before delivery and the Keep
+process needs no `/dev/tpm*` access. The unit adds `LimitCORE=0`,
+`LimitMEMLOCK=infinity`, `NoNewPrivileges=yes`, `PrivateDevices=yes`,
+`PrivateTmp=yes`, `ProtectSystem=strict`, `ProtectHome=yes`,
+`RestrictAddressFamilies=AF_UNIX`, `RestrictNamespaces=yes`,
+`MemoryDenyWriteExecute=yes`, and empty capability sets.
+`scripts/install-keep-system.sh` creates the sealed credential from 32 bytes of
+`/dev/urandom` via `systemd-creds encrypt --with-key=tpm2 --name=atlas-keep-master-key`
+without writing a plaintext key file, installs the owner/agent env file mode
+`0600`, restarts the unit, and waits for the socket. It never edits TPM udev
+rules, device ownership/permissions, disk-encryption, or boot settings.
+
+`open_vault_with_failover` tries the systemd-delivered master key first and
+verifies it through the persisted key-check envelope. It falls back to the
+passphrase recovery envelope only for a missing credential directory/file,
+wrong key, malformed length, or unreadable-not-found path; unsafe directory or
+file metadata and permission/path I/O errors fail closed without asking for a
+passphrase. `TerminalPrompt` uses `rpassword` no-echo input, converts bytes
+into `Zeroizing<Vec<u8>>`, and zeroizes the temporary string immediately.
+
+`run_daemon` wires the idle timer (`Timer` every second), SIGUSR1 -> `Suspend`,
+SIGUSR2 -> `ScreenLock`, SIGHUP -> `Resume`, and SIGINT/SIGTERM -> `Stop`;
+resume/activity never unlocks a locked vault. The binary calls
+`harden_before_start()` before reading any credential or opening the vault.
+The real spawned-daemon test observes `/proc/<pid>/limits` `Max core file
+size` soft/hard `0` and `/proc/<pid>/status` `VmLck > 0`, plus signal-driven
+lock reasons, idle lock, persisted reopen, recovery prompt failover, and
+cross-UID rejection.
+
+Verification: `cargo test -p atlas-keep` passed 33 tests; full workspace
+`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and
+`cargo test` passed `passed=244 failed=0`; staged installer output had mode
+`0700` state dir, `0600` env file, `0644` unit, and `0755` daemon;
+`systemd-analyze verify --root=<staged-root>` exited `0`; `bash -n
+scripts/install-keep-system.sh` passed. Live root TPM provisioning and service
+start remain unexecuted on the host and must be proven separately before
+marking KEEP-02 complete.

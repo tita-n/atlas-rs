@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use nix::fcntl::{renameat2, RenameFlags, AT_FDCWD};
 use nix::unistd::geteuid;
 use ring::rand::SecureRandom;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -172,7 +173,8 @@ impl RotationReport {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LockReason {
     Manual,
     Idle,

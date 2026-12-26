@@ -6,11 +6,25 @@ use ring::rand::SecureRandom;
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
+mod access;
+mod daemon;
 mod harden;
+mod paths;
 mod storage;
 mod vault;
 
+pub use access::{
+    open_vault_with_failover, recovery_context, systemd_credential_directory, OpenedVault,
+    PromptError, SecretPrompt, TerminalPrompt, UnlockSource, VaultAccessError,
+    CREDENTIALS_DIRECTORY_ENV, RECOVERY_CONTEXT_PURPOSE, RECOVERY_CONTEXT_RECORD,
+};
+pub use daemon::{
+    harden_before_start, run_daemon, DaemonConfig, DaemonError, KeepClient, KeepClientError,
+    KeepDaemon, KeepRequest, KeepResponse, StatusSnapshot, DEFAULT_MASTER_KEY_ID,
+    KEEP_PROTOCOL_VERSION, MAX_REQUEST_BYTES, SOCKET_FILE_NAME,
+};
 pub use harden::{disable_core_dumps, harden_process, lock_process_memory, HardenError};
+pub use paths::{KeepPaths, PathsError};
 pub use storage::{StoreError, VaultStore};
 pub use vault::{
     KeyLoadError, LockPolicy, LockReason, MasterKey, RecoveryRotation, RotationReport, Vault,
