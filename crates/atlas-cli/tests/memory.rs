@@ -2,9 +2,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
+use atlas_core::config::Config;
 use atlas_core::paths::{AtlasPaths, XdgEnv};
+use atlas_daemon::Daemon;
 use atlas_memory::{Database, MessageRole, DEFAULT_PERSONALITY};
 use rusqlite::Connection;
+use std::time::Duration;
 
 fn temp_paths(root: &Path) -> AtlasPaths {
     AtlasPaths::resolve(&XdgEnv {
@@ -39,8 +42,29 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-#[test]
-fn memory_cli_lists_edits_deletes_and_imports() {
+async fn start_daemon(
+    root: &Path,
+) -> (
+    tokio::task::JoinHandle<Result<(), atlas_daemon::DaemonError>>,
+    atlas_core::paths::AtlasPaths,
+) {
+    let paths = temp_paths(root);
+    paths.ensure_private_dirs().expect("private dirs");
+    let daemon = Daemon::bind(&paths, Config::default()).expect("bind daemon");
+    let handle = tokio::spawn(daemon.serve());
+    (handle, paths)
+}
+
+async fn await_daemon(handle: tokio::task::JoinHandle<Result<(), atlas_daemon::DaemonError>>) {
+    let result = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("daemon should stop promptly")
+        .expect("daemon task should not panic");
+    result.expect("daemon should serve without error");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_cli_lists_edits_deletes_and_imports() {
     let root = tempfile::tempdir().expect("tempdir");
     let paths = temp_paths(root.path());
     paths.ensure_private_dirs().expect("private dirs");
@@ -58,6 +82,7 @@ fn memory_cli_lists_edits_deletes_and_imports() {
         db.store_correction("assistant said X", "Never say X", "Never say X", user.id)
             .expect("correction");
     }
+    let (daemon, _paths) = start_daemon(root.path()).await;
 
     let list = run_atlas(root.path(), &["memory", "list"]);
     assert!(list.status.success(), "list stderr: {}", stderr(&list));
@@ -168,6 +193,10 @@ fn memory_cli_lists_edits_deletes_and_imports() {
     let missing = run_atlas(root.path(), &["memory", "delete-fact", "999"]);
     assert!(!missing.status.success());
     assert!(stderr(&missing).contains("fact #999 not found"));
+
+    let stop = run_atlas(root.path(), &["daemon", "stop"]);
+    assert!(stop.status.success(), "stop stderr: {}", stderr(&stop));
+    await_daemon(daemon).await;
 }
 
 #[test]

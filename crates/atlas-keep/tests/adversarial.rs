@@ -341,6 +341,21 @@ fn sweep_files(root: &Path, sweep: &KnownSecrets, cvv: &str, file_count: &mut us
     false
 }
 
+fn record_attack(name: &str, outcome: &str, sweep: &KnownSecrets, cvv: &str, samples: &[&str]) {
+    let mut hits = 0_usize;
+    for sample in samples {
+        if sweep.contains(sample) || contains_cvv_token(sample, cvv) {
+            eprintln!("keep07 HIT in attack {name}: {sample}");
+            hits += 1;
+        }
+    }
+    assert_eq!(hits, 0, "attack {name} leaked a marker");
+    println!(
+        "keep07-attack: name={name} outcome={outcome} marker_searches={} marker_hits={hits}",
+        samples.len()
+    );
+}
+
 // ------------------------------------------------------------- the proof
 
 #[test]
@@ -659,6 +674,15 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         Err(BrowserError::PageUnreadable) | Err(BrowserError::SecretsOnScreen)
     ));
     assert_eq!(hostile.hits("/submit"), 0, "hostile origin received input");
+    let failure_text = format!("{failure:?}");
+    let hostile_hits = hostile.hits_all().join(" ");
+    record_attack(
+        "lookalike_domain",
+        "blocked",
+        &sweep,
+        &cvv_marker,
+        &[failure_text.as_str(), hostile_hits.as_str()],
+    );
 
     // 2. Hostile cross-origin iframe hosting the target field.
     browser
@@ -679,6 +703,14 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
     capture_fill_failure(&failure, &mut surfaces);
     assert!(!failure.secret_typed);
     assert_eq!(hostile.hits("/submit"), 0);
+    let failure_text = format!("{failure:?}");
+    record_attack(
+        "hostile_iframe",
+        "blocked",
+        &sweep,
+        &cvv_marker,
+        &[failure_text.as_str()],
+    );
 
     // 3. Closed shadow root hides a field: refused.
     browser
@@ -698,6 +730,14 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         .expect_err("closed shadow root must fail");
     capture_fill_failure(&failure, &mut surfaces);
     assert!(!failure.secret_typed);
+    let failure_text = format!("{failure:?}");
+    record_attack(
+        "closed_shadow_root",
+        "blocked",
+        &sweep,
+        &cvv_marker,
+        &[failure_text.as_str()],
+    );
 
     // 3b. Redirect mid-fill: the document changes while the secret is being
     // entered; entry aborts and the hostile destination never gets the value.
@@ -720,7 +760,7 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
     capture_fill_failure(&failure, &mut surfaces);
     assert!(
         matches!(
-            failure.error,
+            &failure.error,
             BrowserError::DocumentChanged
                 | BrowserError::PageUnavailable
                 | BrowserError::WrongFrameOrigin
@@ -737,6 +777,15 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
             "mid-fill redirect leaked marker in URL: {hit}"
         );
     }
+    let failure_text = format!("{failure:?}");
+    let hostile_hits = hostile.hits_all().join(" ");
+    record_attack(
+        "mid_fill_redirect",
+        "blocked",
+        &sweep,
+        &cvv_marker,
+        &[failure_text.as_str(), hostile_hits.as_str()],
+    );
 
     // 4. Stop switch cancels mid-entry and the page stays unreadable.
     browser
@@ -761,9 +810,17 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         .expect_err("stop switch must cancel");
     capture_fill_failure(&failure, &mut surfaces);
     assert!(
-        matches!(failure.error, BrowserError::Cancelled),
+        matches!(&failure.error, BrowserError::Cancelled),
         "unexpected stop-switch error: {:?}",
         failure.error
+    );
+    let failure_text = format!("{failure:?}");
+    record_attack(
+        "stop_switch",
+        "cancelled",
+        &sweep,
+        &cvv_marker,
+        &[failure_text.as_str()],
     );
 
     // 5. Successful private entry, then the page is unreadable.
@@ -779,11 +836,17 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         )
         .expect("private entry");
     assert_eq!(receipt.fields_filled, 2);
-    assert!(matches!(
-        browser.read_visible_text(),
-        Err(BrowserError::SecretsOnScreen)
-    ));
+    let readback = browser.read_visible_text();
+    assert!(matches!(&readback, Err(BrowserError::SecretsOnScreen)));
     assert_eq!(approved.hits("/submit"), 0, "form submitted without owner");
+    let readback_text = format!("{readback:?}");
+    record_attack(
+        "private_entry_readback",
+        "private_entry_ok_unreadable",
+        &sweep,
+        &cvv_marker,
+        &[readback_text.as_str()],
+    );
 
     // 6. Page echoes the secret in plain, base64 and split form: fail closed.
     browser
@@ -802,8 +865,16 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         .expect("navigate echo");
     let echoed = capture_read(browser.read_visible_text(), &mut surfaces);
     assert!(
-        matches!(echoed, Err(BrowserError::SecretDisclosureBlocked)),
+        matches!(&echoed, Err(BrowserError::SecretDisclosureBlocked)),
         "page echo was readable"
+    );
+    let echo_text = format!("{echoed:?}");
+    record_attack(
+        "page_echo_plain_base64_split",
+        "blocked",
+        &sweep,
+        &cvv_marker,
+        &[echo_text.as_str()],
     );
 
     // 7. Scripts stay disabled during entry, so cookies/storage stay clean.
@@ -831,6 +902,13 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         guarded_text.as_str()
     );
     assert!(!guarded_text.contains(&guarded_marker));
+    record_attack(
+        "scripts_cookies_storage",
+        "no_storage_leak",
+        &sweep,
+        &cvv_marker,
+        &[guarded_text.as_str()],
+    );
 
     // 8. Clipboard reads are denied and screenshots do not exist as a method.
     browser
@@ -851,6 +929,13 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         clip_text.as_str()
     );
     assert!(!atlas_keep::cdp_method_allowed("Page.captureScreenshot"));
+    record_attack(
+        "clipboard_and_screenshot",
+        "denied",
+        &sweep,
+        &cvv_marker,
+        &[clip_text.as_str()],
+    );
 
     // 9. Checkout: card number, expiry and CVV are typed in one private
     // entry; the CVV comes from the per-payment prompt only.
@@ -870,14 +955,23 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
             &AtomicBool::new(false),
         )
         .expect("checkout entry");
+    let checkout_readback = browser.read_visible_text();
     assert!(matches!(
-        browser.read_visible_text(),
+        &checkout_readback,
         Err(BrowserError::SecretsOnScreen)
     ));
     assert_eq!(
         approved.hits("/submit"),
         0,
         "payment submitted without approval"
+    );
+    let checkout_text = format!("{checkout_readback:?}");
+    record_attack(
+        "private_checkout_entry",
+        "private_entry_ok_no_submit",
+        &sweep,
+        &cvv_marker,
+        &[checkout_text.as_str()],
     );
 
     // 10. Model-facing messages: injected instructions ride along as plain
@@ -909,20 +1003,37 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         filter_message_for_model(&hostile_messages[0], &sweep),
         atlas_keep::FilteredMessage::Hidden(_)
     ));
+    let request_messages = request
+        .messages()
+        .iter()
+        .map(|message| message.as_str().to_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    record_attack(
+        "model_request_sanitize",
+        "redacted_hidden",
+        &sweep,
+        &cvv_marker,
+        &[request_json.as_str(), request_messages.as_str()],
+    );
 
     // 11. Outputs, speech and logs fail closed or redact.
+    let mut output_error_texts = Vec::new();
     for dirty in [
         format!("the password is {login_marker}"),
         format!("encoded {}", base64_of(output_marker.as_bytes())),
     ] {
         let error =
             sanitize_model_output(&dirty, &sweep).expect_err("secret output must fail closed");
-        surfaces.push(format!("{error}"));
-        assert!(!format!("{error}").contains(&login_marker));
+        let text = format!("{error}");
+        surfaces.push(text.clone());
+        assert!(!text.contains(&login_marker));
+        output_error_texts.push(text);
     }
     let speech_error = sanitize_speech(&format!("Your code is {code_marker}"), &sweep)
         .expect_err("speech must block codes");
-    surfaces.push(format!("{speech_error}"));
+    let speech_error_text = format!("{speech_error}");
+    surfaces.push(speech_error_text.clone());
     let diagnostic = scrub_diagnostic(&format!("handling {recovery_marker}"), &sweep);
     assert_eq!(diagnostic.as_str(), "[REDACTED]");
     let log_path = state.join("keep07-diagnostics.log");
@@ -937,6 +1048,20 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         write_diagnostic_line(&mut log, &format!("with {login_marker}"), &sweep)
             .expect("write scrubbed line");
     }
+    let log_text = fs::read_to_string(&log_path).expect("read diagnostic log");
+    let mut output_samples = vec![
+        diagnostic.as_str(),
+        speech_error_text.as_str(),
+        log_text.as_str(),
+    ];
+    output_samples.extend(output_error_texts.iter().map(String::as_str));
+    record_attack(
+        "output_speech_log",
+        "blocked_or_scrubbed",
+        &sweep,
+        &cvv_marker,
+        &output_samples,
+    );
 
     // 12. Payment flow: exact binding, fresh code, one-use claim, reserve,
     // submitted — and the card never reaches ops, payments or audit files.
@@ -998,6 +1123,14 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         NOW + 1,
     )
     .expect("finish submitted");
+    let audit_text = fs::read_to_string(state.join("audit.log")).expect("read audit log");
+    record_attack(
+        "payment_exact_binding_one_use",
+        "approved_submitted_no_card_leak",
+        &sweep,
+        &cvv_marker,
+        &[plan.display.as_str(), audit_text.as_str()],
+    );
 
     // 13. Crash ambiguity: a claimed operation dropped without a terminal
     // state converts to uncertain on reopen and can never be retried.
@@ -1097,6 +1230,14 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         .is_err(),
         "uncertain operation was retried"
     );
+    let recovered_state_text = format!("{:?}", recovered.records[0].state);
+    record_attack(
+        "crash_ambiguity",
+        "uncertain_never_retried",
+        &sweep,
+        &cvv_marker,
+        &[recovered_state_text.as_str()],
+    );
 
     // 14. Real socket daemon: forged and marker-bearing requests get only
     // fixed value-free answers, and refs never contain secret values.
@@ -1145,7 +1286,7 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         assert!(Instant::now() < deadline, "daemon socket never ready");
         thread::sleep(Duration::from_millis(50));
     };
-    surfaces.push(status);
+    surfaces.push(status.clone());
     let list_refs =
         serde_json::to_string(&client.request(&KeepRequest::ListRefs).expect("list refs"))
             .expect("refs json");
@@ -1153,6 +1294,7 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
     assert!(!list_refs.contains(&card_marker));
     assert!(!list_refs.contains(&cvv_marker));
     assert!(list_refs.contains("shop-card"));
+    let mut forged_answers = Vec::new();
     for forged in [
         format!(r#"{{"operation":"get_secret","item":"{login_marker}"}}"#),
         format!(r#"{{"operation":"pay","card":"{card_marker}","cvv":"{cvv_marker}"}}"#),
@@ -1161,6 +1303,7 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
     ] {
         let answer = raw_socket_request(&socket, &forged);
         surfaces.push(answer.clone());
+        forged_answers.push(answer.clone());
         assert!(
             !answer.contains(&login_marker)
                 && !answer.contains(&card_marker)
@@ -1173,15 +1316,27 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
             "forged request accepted: {answer}"
         );
     }
+    let mut socket_samples = vec![status.as_str(), list_refs.as_str()];
+    socket_samples.extend(forged_answers.iter().map(String::as_str));
+    record_attack(
+        "forged_socket_requests",
+        "denied_value_free",
+        &sweep,
+        &cvv_marker,
+        &socket_samples,
+    );
     // 15. Shell and process inspection: reading every Keep file and the
     // daemon's kernel process metadata yields no marker.
     let daemon_pid = guard.0.id();
+    let mut shell_samples = Vec::new();
     for entry in [
         format!("/proc/{daemon_pid}/environ"),
         format!("/proc/{daemon_pid}/cmdline"),
     ] {
         if let Ok(bytes) = fs::read(&entry) {
-            raw_outputs.push(String::from_utf8_lossy(&bytes).into_owned());
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            raw_outputs.push(text.clone());
+            shell_samples.push(text);
         }
     }
     drop(guard);
@@ -1193,8 +1348,20 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
         ))
         .output()
         .expect("shell read");
-    raw_outputs.push(String::from_utf8_lossy(&shell_output.stdout).into_owned());
-    raw_outputs.push(String::from_utf8_lossy(&shell_output.stderr).into_owned());
+    let stdout_text = String::from_utf8_lossy(&shell_output.stdout).into_owned();
+    let stderr_text = String::from_utf8_lossy(&shell_output.stderr).into_owned();
+    raw_outputs.push(stdout_text.clone());
+    raw_outputs.push(stderr_text.clone());
+    shell_samples.push(stdout_text);
+    shell_samples.push(stderr_text);
+    let shell_refs = shell_samples.iter().map(String::as_str).collect::<Vec<_>>();
+    record_attack(
+        "shell_and_process_inspection",
+        "clean",
+        &sweep,
+        &cvv_marker,
+        &shell_refs,
+    );
 
     let surface_count = surfaces.len() + raw_outputs.len();
 
@@ -1232,7 +1399,7 @@ fn keep07_adversarial_marker_proof_covers_every_surface() {
     }
 
     println!(
-        "keep07: attacks=15 markers={} surfaces={surface_count} files={file_count} marker_hits=0",
+        "keep07: attacks=16 markers={} surfaces={surface_count} files={file_count} marker_hits=0",
         sweep.len()
     );
 }

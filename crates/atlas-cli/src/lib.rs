@@ -4,7 +4,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use atlas_core::protocol::{
-    ErrorCode, Method, Request, Response, ResponseParseError, ResponseResult, StatusInfo,
+    AnswerResult, ErrorCode, MemoryRequest, MemoryResult, Method, Request, Response,
+    ResponseParseError, ResponseResult, StatusInfo,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::UnixStream;
@@ -59,6 +60,34 @@ impl Client {
         }
     }
 
+    pub async fn ask(&mut self, message: &str) -> Result<AnswerResult, ClientError> {
+        let id = self.next_id();
+        match self.send_request(&Request::ask(id, message)).await? {
+            ResponseResult::Answer(result) => Ok(result),
+            other => Err(ClientError::UnexpectedResult {
+                expected: "answer",
+                got: result_name(&other),
+            }),
+        }
+    }
+
+    pub async fn memory(&mut self, request: MemoryRequest) -> Result<MemoryResult, ClientError> {
+        let id = self.next_id();
+        match self.send_request(&Request::memory(id, request)).await? {
+            ResponseResult::Memory(result) => Ok(result),
+            other => Err(ClientError::UnexpectedResult {
+                expected: "memory",
+                got: result_name(&other),
+            }),
+        }
+    }
+
+    fn next_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
     pub async fn request(&mut self, method: Method) -> Result<ResponseResult, ClientError> {
         let id = self.next_id;
         self.next_id = self
@@ -99,6 +128,8 @@ fn result_name(result: &ResponseResult) -> &'static str {
         ResponseResult::Pong => "pong",
         ResponseResult::Status(_) => "status",
         ResponseResult::Shutdown => "shutdown",
+        ResponseResult::Answer(_) => "answer",
+        ResponseResult::Memory(_) => "memory",
     }
 }
 

@@ -1269,3 +1269,25 @@ Verification: full workspace `cargo fmt --check`, `cargo clippy --all-targets
 `crates/atlas-memory/tests/memory_phase5.rs`,
 `crates/atlas-agent/tests/memory_prompt.rs`, and
 `crates/atlas-cli/tests/memory.rs`.
+
+## D059 — Live daemon uses memory, agent, tools, and Keep filtering
+
+- The daemon is the only SQLite owner. `atlas ask` and `atlas memory ...`
+  use versioned protocol `Ask`/`Memory` requests; the CLI no longer opens the
+  database directly while the daemon runs.
+- A live turn builds the memory system prompt (personality + relevant facts +
+  relevant corrections), appends the continuous stored history, filters the
+  incoming message and outgoing answer through KEEP-05, runs the `atlas-agent`
+  tool loop through the configured provider with retries, then extracts
+  quote-validated facts and standing corrections and stores them under a fresh
+  DB lock. Database guards are never held across awaits; extraction uses
+  DB-free `extract_candidates` methods first.
+- The daemon chooses a usable tool workspace from its launch directory. Because
+  a systemd user service may start in the home directory (or `/`), which the
+  sandbox intentionally rejects, it falls back to a private mode-0700 directory
+  under the Atlas data root instead of failing every live turn.
+- Earlier-phase modules that are tested but not yet consulted by the runtime
+  execution path were unticked in `docs/PLAN.md` and listed in
+  `docs/PROGRESS.md`; they are not claimed as wired. KEEP-07 now prints one
+  `keep07-attack` line per attack with outcome and marker-search count
+  (16 attack lines, zero marker hits), plus the aggregate surface/file sweep.

@@ -473,6 +473,39 @@ impl FactExtractor {
         }
     }
 
+    /// Asks the model for fact candidates without touching the database.
+    pub async fn extract_candidates(
+        &self,
+        user_content: &str,
+        assistant_content: &str,
+    ) -> Result<Vec<FactCandidate>, MemoryError> {
+        if user_content.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let request = CompletionRequest {
+            model: self.model.clone(),
+            messages: vec![
+                LlmMessage::text(LlmRole::System, FACT_EXTRACTION_PROMPT),
+                LlmMessage::text(
+                    LlmRole::User,
+                    format!(
+                        "User message:\n\"\"\"\n{}\n\"\"\"\n\nAssistant response for context:\n\"\"\"\n{}\n\"\"\"",
+                        user_content, assistant_content
+                    ),
+                ),
+            ],
+            max_tokens: Some(self.max_tokens),
+            temperature: Some(0.0),
+            tools: Vec::new(),
+        };
+        let response = self
+            .provider
+            .complete_with_cancel(request, CancellationToken::new())
+            .await
+            .map_err(|error| MemoryError::Extraction(error.to_string()))?;
+        Ok(parse_fact_extraction(&response.content))
+    }
+
     pub async fn extract_and_store(
         &self,
         db: &Database,
@@ -489,31 +522,9 @@ impl FactExtractor {
                 id: user_message_id,
             });
         }
-        if message.content.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-        let request = CompletionRequest {
-            model: self.model.clone(),
-            messages: vec![
-                LlmMessage::text(LlmRole::System, FACT_EXTRACTION_PROMPT),
-                LlmMessage::text(
-                    LlmRole::User,
-                    format!(
-                        "User message:\n\"\"\"\n{}\n\"\"\"\n\nAssistant response for context:\n\"\"\"\n{}\n\"\"\"",
-                        message.content, assistant_content
-                    ),
-                ),
-            ],
-            max_tokens: Some(self.max_tokens),
-            temperature: Some(0.0),
-            tools: Vec::new(),
-        };
-        let response = self
-            .provider
-            .complete_with_cancel(request, CancellationToken::new())
-            .await
-            .map_err(|error| MemoryError::Extraction(error.to_string()))?;
-        let candidates = parse_fact_extraction(&response.content);
+        let candidates = self
+            .extract_candidates(&message.content, assistant_content)
+            .await?;
         db.store_fact_candidates(user_message_id, &candidates)
     }
 }
@@ -1002,6 +1013,41 @@ impl CorrectionExtractor {
         }
     }
 
+    /// Asks the model for standing-correction candidates without touching the
+    /// database.
+    pub async fn extract_candidates(
+        &self,
+        user_content: &str,
+        assistant_content: &str,
+    ) -> Result<Vec<CorrectionCandidate>, MemoryError> {
+        if user_content.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let request = CompletionRequest {
+            model: self.model.clone(),
+            messages: vec![
+                LlmMessage::text(LlmRole::System, CORRECTION_EXTRACTION_PROMPT),
+                LlmMessage::text(
+                    LlmRole::User,
+                    format!(
+                        "Assistant said:\n{}\n\nUser then said:\n{}",
+                        assistant_content.chars().take(800).collect::<String>(),
+                        user_content.chars().take(800).collect::<String>()
+                    ),
+                ),
+            ],
+            max_tokens: Some(self.max_tokens),
+            temperature: Some(0.0),
+            tools: Vec::new(),
+        };
+        let response = self
+            .provider
+            .complete_with_cancel(request, CancellationToken::new())
+            .await
+            .map_err(|error| MemoryError::Extraction(error.to_string()))?;
+        Ok(parse_correction_extraction(&response.content))
+    }
+
     pub async fn extract_and_store(
         &self,
         db: &Database,
@@ -1018,32 +1064,9 @@ impl CorrectionExtractor {
                 id: user_message_id,
             });
         }
-        if message.content.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-        let request = CompletionRequest {
-            model: self.model.clone(),
-            messages: vec![
-                LlmMessage::text(LlmRole::System, CORRECTION_EXTRACTION_PROMPT),
-                LlmMessage::text(
-                    LlmRole::User,
-                    format!(
-                        "Assistant said:\n{}\n\nUser then said:\n{}",
-                        assistant_content.chars().take(800).collect::<String>(),
-                        message.content.chars().take(800).collect::<String>()
-                    ),
-                ),
-            ],
-            max_tokens: Some(self.max_tokens),
-            temperature: Some(0.0),
-            tools: Vec::new(),
-        };
-        let response = self
-            .provider
-            .complete_with_cancel(request, CancellationToken::new())
-            .await
-            .map_err(|error| MemoryError::Extraction(error.to_string()))?;
-        let candidates = parse_correction_extraction(&response.content);
+        let candidates = self
+            .extract_candidates(&message.content, assistant_content)
+            .await?;
         db.store_correction_candidates(user_message_id, assistant_content, &candidates)
     }
 }

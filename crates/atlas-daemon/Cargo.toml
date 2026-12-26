@@ -10,7 +10,10 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+atlas-agent = { path = "../atlas-agent" }
 atlas-core = { path = "../atlas-core" }
+atlas-keep = { path = "../atlas-keep" }
+atlas-llm = { path = "../atlas-llm" }
 atlas-memory = { path = "../atlas-memory" }
 futures-util.workspace = true
 serde_json.workspace = true

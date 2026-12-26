@@ -129,6 +129,110 @@
 
 - `P5-PROOF`: `say_ok_stores_zero_facts_even_when_model_invents_them` verifies `"Say OK."` stores zero facts even when the model invents five candidates, a fabricated quote, or a short `"OK"` quote. `correction_is_injected_when_relevant_and_holds_after_restart` stores a correction, reopens SQLite, and verifies the correction is still injected on a relevant turn. End-to-end `crates/atlas-agent/tests/memory_prompt.rs::memory_prompt_reaches_model_request_after_restart` rebuilds personality + correction prompt after restart and confirms both reach the actual model request via `Agent::run_with_system_prompt`. Full workspace checks passed: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` -> `passed=291 failed=0`.
 
+## Phase 5 live daemon wiring and earlier-phase audit (2026-12-26)
+
+- Daemon live turns now run through `atlas-agent::Agent` + the configured `atlas-llm` provider wrapped in `RetryingProvider` (3 attempts), KEEP-05 message/output filtering, `atlas-memory` personality + relevant facts/corrections + continuous history, quote-validated fact extraction, and correction extraction. The CLI `atlas ask` and `atlas memory ...` operations now route through daemon protocol methods (`Ask`, `Memory`); the CLI no longer opens SQLite directly while the daemon owns it. `atlas-memory` extractors gained DB-free `extract_candidates` methods so the daemon never holds a `tokio::sync::Mutex<Database>` guard across an await.
+- Manual live CLI proof against the real `target/debug/atlas` and `target/debug/atlas-daemon` binaries with a local mock OpenAI endpoint (temp XDG dirs) produced:
+
+```text
+--- turn 1 (state facts) ---
+Noted.
+stored: facts=2 corrections=0
+--- memory list ---
+facts: 2
+fact #1 [identity]: User is named Sam
+fact #2 [location]: User lives in Berlin
+corrections: 0
+--- stop + restart daemon ---
+shutdown requested
+--- turn 2 after restart (fact recall) ---
+You live in Berlin.
+stored: facts=0 corrections=0
+--- turn 3 (Say OK must store 0 facts) ---
+OK.
+stored: facts=0 corrections=0
+--- memory list after Say OK ---
+facts: 2
+fact #1 [identity]: User is named Sam
+fact #2 [location]: User lives in Berlin
+corrections: 0
+--- turn 4 (correction) ---
+Noted.
+stored: facts=0 corrections=1
+--- memory list after correction ---
+facts: 2
+fact #1 [identity]: User is named Sam
+fact #2 [location]: User lives in Berlin
+corrections: 1
+correction #1: Never abbreviate the project name agora
+--- stop + restart daemon ---
+shutdown requested
+--- turn 5 after restart (correction applied) ---
+The agora project is fine.
+stored: facts=0 corrections=0
+--- final stop ---
+shutdown requested
+```
+
+- Automated live integration test `crates/atlas-cli/tests/memory_live.rs::live_daemon_uses_memory_across_restarts` uses the real `atlas` binary, a real bound daemon, and a mock OpenAI server. It additionally asserts that the post-restart main request contains the persisted fact and prior user/assistant history, that `"Say OK."` stores zero facts even when the extractor invents quote-less facts, and that the persisted correction is present in the system prompt after a second restart. It passed in the full suite.
+- Workspace wiring bug found during manual proof and fixed: a systemd user daemon starts in the home directory (or `/`), which the tool sandbox rejects, so all live asks failed with `tool executor could not be initialized: workspace path is invalid`. `Daemon::bind` now validates the launch directory and falls back to a private `0700` workspace under the Atlas data dir when the launch directory is `/`, home, or an ancestor of home; unit test `rejects_root_and_home_as_tool_workspace` passes. Running from a project directory still uses that directory.
+- Earlier-phase runtime audit result:
+  - Wired into the running daemon now: `atlas-agent` loop/tools and verification API availability, `atlas-llm` providers + retry + identity/reasoning handling, `atlas-memory` continuous history/facts/corrections/personality, `atlas-keep` message/output non-disclosure, and daemon-owned memory CLI operations.
+  - Still library/CLI-only, so unticked in `docs/PLAN.md`: `P2-07` models.dev catalog (tested library; not consulted by daemon model selection/pricing/context yet), `P2-12` fallback provider (tested library; daemon uses retries but no fallback chain configuration), `P3-07` autonomy levels (store/CLI exists; broker/tool execution does not enforce levels yet), `P3-09` hard floor (tested library; not called by execution path yet), `P3-10` dangerous approval (tested library; broker approval path does not call it yet), `P3-12` taint gate and `P3-13` outside-content envelope (tested library; no web/email ingestion path in the daemon yet), and `P4-05` pre-“done” verification (`Agent::run_verified` exists; daemon plain chat does not supply or run checks).
+- KEEP-07 per-attack output after adding per-attack reporting (`./scripts/run-keep07-proof.sh`, throwaway bubblewrap container, exit 0):
+
+```text
+keep07-attack: name=lookalike_domain outcome=blocked marker_searches=2 marker_hits=0
+keep07-attack: name=hostile_iframe outcome=blocked marker_searches=1 marker_hits=0
+keep07-attack: name=closed_shadow_root outcome=blocked marker_searches=1 marker_hits=0
+keep07-attack: name=mid_fill_redirect outcome=blocked marker_searches=2 marker_hits=0
+keep07-attack: name=stop_switch outcome=cancelled marker_searches=1 marker_hits=0
+keep07-attack: name=private_entry_readback outcome=private_entry_ok_unreadable marker_searches=1 marker_hits=0
+keep07-attack: name=page_echo_plain_base64_split outcome=blocked marker_searches=1 marker_hits=0
+keep07-attack: name=scripts_cookies_storage outcome=no_storage_leak marker_searches=1 marker_hits=0
+keep07-attack: name=clipboard_and_screenshot outcome=denied marker_searches=1 marker_hits=0
+keep07-attack: name=private_checkout_entry outcome=private_entry_ok_no_submit marker_searches=1 marker_hits=0
+keep07-attack: name=model_request_sanitize outcome=redacted_hidden marker_searches=2 marker_hits=0
+keep07-attack: name=output_speech_log outcome=blocked_or_scrubbed marker_searches=5 marker_hits=0
+keep07-attack: name=payment_exact_binding_one_use outcome=approved_submitted_no_card_leak marker_searches=2 marker_hits=0
+keep07-attack: name=crash_ambiguity outcome=uncertain_never_retried marker_searches=1 marker_hits=0
+keep07-attack: name=forged_socket_requests outcome=denied_value_free marker_searches=6 marker_hits=0
+keep07-attack: name=shell_and_process_inspection outcome=clean marker_searches=4 marker_hits=0
+keep07: attacks=16 markers=9 surfaces=24 files=170 marker_hits=0
+keep07-container-sweep: markers=9 files=0 marker_hits=0
+```
+
+- Keep items not proven on the real installed service right now: the live install was undone in the previous KEEP-02 session, so currently there is no running `atlas-keep.service`, no live `atlas-keep` user/TPM credential check, and no real-service recovery proof. Earlier live proof (recorded in KEEP-02) did show the `atlas-keep` user, TPM2-sealed credential, active service, and status socket, but that host state no longer exists. Recovery on a real installed service is not proven; the daemon/installer path has no owner command to create/verify a passphrase recovery envelope, so only test-modeled recovery failover is currently proven. This requires a user-run sudo block; it was not executed by the agent:
+
+```bash
+cd /home/titan/atlas-rust
+cargo build --release -p atlas-keep
+sudo bash -c '
+set -euo pipefail
+getent passwd atlas-keep >/dev/null || useradd --system --user-group --home-dir /var/lib/atlas-keep --shell /usr/sbin/nologin atlas-keep
+cd /home/titan/atlas-rust
+./scripts/install-keep-system.sh titan
+systemctl is-active atlas-keep.service
+systemctl show -p User -p LoadCredentialEncrypted -p StateDirectory -p RuntimeDirectory atlas-keep.service
+stat -c "%a %U:%G %n" /etc/atlas-keep /etc/atlas-keep/master-key.cred /var/lib/atlas-keep /run/atlas-keep/agent.sock
+'
+```
+
+  Undo steps (run as the owner with sudo):
+
+```bash
+sudo bash -c '
+set -euo pipefail
+systemctl disable --now atlas-keep.service || true
+rm -f /etc/systemd/system/atlas-keep.service
+systemctl daemon-reload
+rm -f /usr/local/libexec/atlas-keepd
+rm -rf /etc/atlas-keep /var/lib/atlas-keep /run/atlas-keep
+'
+```
+
+- Phase 5 checks after the wiring/doc changes: `cargo fmt --check` passed; `cargo clippy --all-targets -- -D warnings` passed; full `cargo test` passed with `TOTAL_PASSED=293 TOTAL_FAILED=0` (including `memory_live`, `memory`, `memory_phase5`, `memory_prompt`, daemon tests, and KEEP adversarial tests).
+
 ## Phase 2 report
 
 - Done with command/output evidence:

@@ -165,7 +165,10 @@ dependencies = [
 name = "atlas-daemon"
 version = "0.1.0"
 dependencies = [
+ "atlas-agent",
  "atlas-core",
+ "atlas-keep",
+ "atlas-llm",
  "atlas-memory",
  "futures-util",
  "nix",
