@@ -20,6 +20,9 @@ const MAX_KEY_ID_BYTES: usize = 128;
 const MAX_ENVELOPE_CIPHERTEXT_BYTES: usize = 16 * 1024 * 1024;
 const VALUE_ENVELOPE_MAGIC: &[u8; 4] = b"ATKV";
 const RECOVERY_ENVELOPE_MAGIC: &[u8; 4] = b"ATKR";
+const BACKUP_MAGIC: &[u8; 4] = b"ATKB";
+const MAX_BACKUP_ENTRIES: usize = 1024;
+const MAX_BACKUP_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum VaultError {
@@ -73,6 +76,18 @@ impl VaultContext {
         let mut aad = encode_context(b"atlas-keep/value/v1", self);
         append_part(&mut aad, key_id.as_bytes());
         aad
+    }
+
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    pub fn record(&self) -> &str {
+        &self.record
+    }
+
+    pub fn purpose(&self) -> &str {
+        &self.purpose
     }
 }
 
@@ -267,6 +282,177 @@ impl RecoveryEnvelope {
             ciphertext,
         })
     }
+}
+
+/// One encrypted item plus the public context needed to authenticate it during
+/// recovery. Context is not secret and remains authenticated as AEAD data.
+pub struct BackupEntry {
+    context: VaultContext,
+    envelope: EncryptedEnvelope,
+}
+
+impl BackupEntry {
+    pub fn new(context: VaultContext, envelope: EncryptedEnvelope) -> Self {
+        Self { context, envelope }
+    }
+
+    pub fn context(&self) -> &VaultContext {
+        &self.context
+    }
+
+    pub fn envelope(&self) -> &EncryptedEnvelope {
+        &self.envelope
+    }
+}
+
+/// Portable encrypted backup. The included recovery envelope contains no
+/// plaintext master key; entries contain only encrypted records.
+pub struct VaultBackup {
+    recovery_context: VaultContext,
+    recovery: RecoveryEnvelope,
+    entries: Vec<BackupEntry>,
+}
+
+impl VaultBackup {
+    pub fn new(
+        recovery_context: VaultContext,
+        recovery: RecoveryEnvelope,
+        entries: Vec<BackupEntry>,
+    ) -> Result<Self, VaultError> {
+        validate_backup_entries(&entries)?;
+        Ok(Self {
+            recovery_context,
+            recovery,
+            entries,
+        })
+    }
+
+    pub fn recovery_context(&self) -> &VaultContext {
+        &self.recovery_context
+    }
+
+    pub fn recovery(&self) -> &RecoveryEnvelope {
+        &self.recovery
+    }
+
+    pub fn entries(&self) -> &[BackupEntry] {
+        &self.entries
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, VaultError> {
+        validate_backup_entries(&self.entries)?;
+        let recovery_bytes = self.recovery.to_bytes()?;
+        let recovery_len =
+            u32::try_from(recovery_bytes.len()).map_err(|_| VaultError::InvalidEnvelope)?;
+        let entry_count =
+            u32::try_from(self.entries.len()).map_err(|_| VaultError::InvalidEnvelope)?;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(BACKUP_MAGIC);
+        bytes.push(1);
+        append_context(&mut bytes, &self.recovery_context)?;
+        bytes.extend_from_slice(&recovery_len.to_be_bytes());
+        bytes.extend_from_slice(&recovery_bytes);
+        bytes.extend_from_slice(&entry_count.to_be_bytes());
+        for entry in &self.entries {
+            append_context(&mut bytes, &entry.context)?;
+            let envelope = entry.envelope.to_bytes()?;
+            let envelope_len =
+                u32::try_from(envelope.len()).map_err(|_| VaultError::InvalidEnvelope)?;
+            bytes.extend_from_slice(&envelope_len.to_be_bytes());
+            bytes.extend_from_slice(&envelope);
+            if bytes.len() > MAX_BACKUP_BYTES {
+                return Err(VaultError::InvalidEnvelope);
+            }
+        }
+        if bytes.len() > MAX_BACKUP_BYTES {
+            return Err(VaultError::InvalidEnvelope);
+        }
+        Ok(bytes)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, VaultError> {
+        if bytes.len() > MAX_BACKUP_BYTES {
+            return Err(VaultError::InvalidEnvelope);
+        }
+        let mut cursor = 0;
+        if take(bytes, &mut cursor, BACKUP_MAGIC.len())? != BACKUP_MAGIC {
+            return Err(VaultError::InvalidEnvelope);
+        }
+        let version = take(bytes, &mut cursor, 1)?[0];
+        if version != 1 {
+            return Err(VaultError::UnsupportedVersion);
+        }
+        let recovery_context = take_context(bytes, &mut cursor)?;
+        let recovery_len = take_u32(bytes, &mut cursor)? as usize;
+        let recovery = RecoveryEnvelope::from_bytes(take(bytes, &mut cursor, recovery_len)?)?;
+        let entry_count = take_u32(bytes, &mut cursor)? as usize;
+        if entry_count > MAX_BACKUP_ENTRIES {
+            return Err(VaultError::InvalidEnvelope);
+        }
+        let mut entries = Vec::with_capacity(entry_count);
+        for _ in 0..entry_count {
+            let context = take_context(bytes, &mut cursor)?;
+            let envelope_len = take_u32(bytes, &mut cursor)? as usize;
+            let envelope = EncryptedEnvelope::from_bytes(take(bytes, &mut cursor, envelope_len)?)?;
+            entries.push(BackupEntry { context, envelope });
+        }
+        if cursor != bytes.len() {
+            return Err(VaultError::InvalidEnvelope);
+        }
+        Self::new(recovery_context, recovery, entries)
+    }
+}
+
+fn validate_backup_entries(entries: &[BackupEntry]) -> Result<(), VaultError> {
+    if entries.len() > MAX_BACKUP_ENTRIES {
+        return Err(VaultError::InvalidEnvelope);
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        if entries[..index]
+            .iter()
+            .any(|prior| prior.context == entry.context)
+        {
+            return Err(VaultError::InvalidEnvelope);
+        }
+    }
+    Ok(())
+}
+
+fn append_context(bytes: &mut Vec<u8>, context: &VaultContext) -> Result<(), VaultError> {
+    for value in [&context.owner, &context.record, &context.purpose] {
+        let length = u16::try_from(value.len()).map_err(|_| VaultError::InvalidContext)?;
+        bytes.extend_from_slice(&length.to_be_bytes());
+        bytes.extend_from_slice(value.as_bytes());
+    }
+    Ok(())
+}
+
+fn take_context(bytes: &[u8], cursor: &mut usize) -> Result<VaultContext, VaultError> {
+    let mut parts = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let length = u16::from_be_bytes(
+            take(bytes, cursor, 2)?
+                .try_into()
+                .map_err(|_| VaultError::InvalidEnvelope)?,
+        ) as usize;
+        if length == 0 || length > 1024 {
+            return Err(VaultError::InvalidEnvelope);
+        }
+        parts.push(
+            std::str::from_utf8(take(bytes, cursor, length)?)
+                .map_err(|_| VaultError::InvalidEnvelope)?
+                .to_owned(),
+        );
+    }
+    VaultContext::new(parts.remove(0), parts.remove(0), parts.remove(0))
+}
+
+fn take_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, VaultError> {
+    Ok(u32::from_be_bytes(
+        take(bytes, cursor, 4)?
+            .try_into()
+            .map_err(|_| VaultError::InvalidEnvelope)?,
+    ))
 }
 
 impl fmt::Debug for RecoveryEnvelope {

@@ -8,9 +8,11 @@ use thiserror::Error;
 
 use nix::unistd::geteuid;
 
-use crate::{EncryptedEnvelope, RecoveryEnvelope, VaultError};
+use crate::{EncryptedEnvelope, RecoveryEnvelope, VaultBackup, VaultError};
 
 const MAX_STORED_ENVELOPE_BYTES: u64 = 16 * 1024 * 1024 + 256;
+const MAX_RECOVERY_ENVELOPE_BYTES: u64 = 128;
+const MAX_BACKUP_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -71,21 +73,45 @@ impl VaultStore {
     ) -> Result<(), StoreError> {
         let path = self.record_path(record_id)?;
         let bytes = envelope.to_bytes()?;
-        self.write_atomic(&path, &bytes)
+        self.write_atomic(&path, &bytes, MAX_STORED_ENVELOPE_BYTES)
     }
 
     pub fn load_record(&self, record_id: &str) -> Result<EncryptedEnvelope, StoreError> {
         let path = self.record_path(record_id)?;
-        EncryptedEnvelope::from_bytes(&self.read_private_file(&path)?).map_err(StoreError::Vault)
+        EncryptedEnvelope::from_bytes(&self.read_private_file(&path, MAX_STORED_ENVELOPE_BYTES)?)
+            .map_err(StoreError::Vault)
     }
 
     pub fn store_recovery(&self, envelope: &RecoveryEnvelope) -> Result<(), StoreError> {
-        self.write_atomic(&self.root.join("recovery.akr"), &envelope.to_bytes()?)
+        self.write_atomic(
+            &self.root.join("recovery.akr"),
+            &envelope.to_bytes()?,
+            MAX_RECOVERY_ENVELOPE_BYTES,
+        )
     }
 
     pub fn load_recovery(&self) -> Result<RecoveryEnvelope, StoreError> {
-        RecoveryEnvelope::from_bytes(&self.read_private_file(&self.root.join("recovery.akr"))?)
-            .map_err(StoreError::Vault)
+        RecoveryEnvelope::from_bytes(
+            &self
+                .read_private_file(&self.root.join("recovery.akr"), MAX_RECOVERY_ENVELOPE_BYTES)?,
+        )
+        .map_err(StoreError::Vault)
+    }
+
+    pub fn store_backup(&self, backup: &VaultBackup) -> Result<(), StoreError> {
+        self.write_atomic(
+            &self.root.join("recovery-backup.akb"),
+            &backup.to_bytes()?,
+            MAX_BACKUP_FILE_BYTES,
+        )
+    }
+
+    pub fn load_backup(&self) -> Result<VaultBackup, StoreError> {
+        VaultBackup::from_bytes(&self.read_private_file(
+            &self.root.join("recovery-backup.akb"),
+            MAX_BACKUP_FILE_BYTES,
+        )?)
+        .map_err(StoreError::Vault)
     }
 
     fn record_path(&self, record_id: &str) -> Result<PathBuf, StoreError> {
@@ -100,8 +126,8 @@ impl VaultStore {
         Ok(self.root.join(format!("{record_id}.akv")))
     }
 
-    fn write_atomic(&self, target: &Path, bytes: &[u8]) -> Result<(), StoreError> {
-        if bytes.len() as u64 > MAX_STORED_ENVELOPE_BYTES {
+    fn write_atomic(&self, target: &Path, bytes: &[u8], max_bytes: u64) -> Result<(), StoreError> {
+        if bytes.len() as u64 > max_bytes {
             return Err(StoreError::TooLarge);
         }
         match fs::symlink_metadata(target) {
@@ -146,7 +172,7 @@ impl VaultStore {
         Ok(())
     }
 
-    fn read_private_file(&self, path: &Path) -> Result<Vec<u8>, StoreError> {
+    fn read_private_file(&self, path: &Path, max_bytes: u64) -> Result<Vec<u8>, StoreError> {
         let metadata = fs::symlink_metadata(path)?;
         if !metadata.file_type().is_file()
             || metadata.permissions().mode() & 0o077 != 0
@@ -154,7 +180,7 @@ impl VaultStore {
         {
             return Err(StoreError::UnsafeFile);
         }
-        if metadata.size() > MAX_STORED_ENVELOPE_BYTES {
+        if metadata.size() > max_bytes {
             return Err(StoreError::TooLarge);
         }
         let file = OpenOptions::new()
@@ -162,9 +188,8 @@ impl VaultStore {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)?;
         let mut bytes = Vec::with_capacity(metadata.size() as usize);
-        file.take(MAX_STORED_ENVELOPE_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_STORED_ENVELOPE_BYTES {
+        file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max_bytes {
             return Err(StoreError::TooLarge);
         }
         Ok(bytes)

@@ -2,7 +2,8 @@ use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 
 use atlas_keep::{
-    decrypt, encrypt, open_recovery_key, seal_recovery_key, StoreError, VaultContext, VaultStore,
+    decrypt, encrypt, open_recovery_key, seal_recovery_key, BackupEntry, StoreError, VaultBackup,
+    VaultContext, VaultError, VaultStore,
 };
 use tempfile::TempDir;
 
@@ -96,4 +97,103 @@ fn private_store_rejects_unsafe_directories_files_and_record_ids() {
         Err(StoreError::UnsafeFile)
     ));
     assert_eq!(fs::read(target).expect("target remains"), b"untouched");
+}
+
+#[test]
+fn encrypted_backup_restores_records_without_tpm_and_is_stored_privately() {
+    let temp = TempDir::new().expect("temporary root");
+    let store = VaultStore::open(temp.path().join("vault")).expect("private store");
+    let master = [0x4b; 32];
+    let passphrase = b"test-only portable recovery phrase";
+    let recovery_context = context("owner", "master-key-v1", "recovery");
+    let records = [
+        (
+            context("owner", "email-login", "login-password"),
+            b"KEEP-BACKUP-EMAIL-TEST-NOT-SECRET".as_slice(),
+        ),
+        (
+            context("owner", "billing-card", "card-number"),
+            b"KEEP-BACKUP-CARD-TEST-NOT-SECRET".as_slice(),
+        ),
+    ]
+    .into_iter()
+    .map(|(context, value)| {
+        let envelope = encrypt(&master, "master-v1", &context, value).expect("encrypt record");
+        (context, value.to_vec(), envelope)
+    })
+    .collect::<Vec<_>>();
+    let recovery =
+        seal_recovery_key(&master, passphrase, &recovery_context).expect("wrap backup key");
+    let expected_values = records
+        .iter()
+        .map(|(_, value, _)| value.clone())
+        .collect::<Vec<_>>();
+    let backup = VaultBackup::new(
+        recovery_context.clone(),
+        recovery,
+        records
+            .into_iter()
+            .map(|(context, _, envelope)| BackupEntry::new(context, envelope))
+            .collect(),
+    )
+    .expect("build encrypted backup");
+    let encoded = backup.to_bytes().expect("encode backup");
+    for value in &expected_values {
+        assert!(!encoded
+            .windows(value.len())
+            .any(|window| window == value.as_slice()));
+    }
+    assert!(!encoded.windows(master.len()).any(|window| window == master));
+    store.store_backup(&backup).expect("store backup");
+
+    let path = temp.path().join("vault/recovery-backup.akb");
+    assert_eq!(
+        fs::metadata(path)
+            .expect("backup metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let loaded = store.load_backup().expect("load backup");
+    let recovered_master =
+        open_recovery_key(passphrase, loaded.recovery_context(), loaded.recovery())
+            .expect("recover master key without TPM");
+    assert_eq!(loaded.entries().len(), expected_values.len());
+    for (entry, expected) in loaded.entries().iter().zip(expected_values) {
+        let restored = decrypt(
+            &recovered_master,
+            "master-v1",
+            entry.context(),
+            entry.envelope(),
+        )
+        .expect("decrypt restored test record");
+        assert_eq!(restored.as_slice(), expected);
+    }
+
+    assert_eq!(
+        VaultBackup::from_bytes(&encoded[..encoded.len() - 1]).err(),
+        Some(VaultError::InvalidEnvelope)
+    );
+    let mut trailing = encoded.clone();
+    trailing.push(0);
+    assert_eq!(
+        VaultBackup::from_bytes(&trailing).err(),
+        Some(VaultError::InvalidEnvelope)
+    );
+
+    let mut altered_context = encoded;
+    let context_start = altered_context
+        .windows(b"email-login".len())
+        .position(|window| window == b"email-login")
+        .expect("test context in manifest");
+    altered_context[context_start] ^= 1;
+    let altered = VaultBackup::from_bytes(&altered_context).expect("parse altered manifest");
+    let altered_key = open_recovery_key(passphrase, altered.recovery_context(), altered.recovery())
+        .expect("master key remains recoverable");
+    let first = altered.entries().first().expect("first backup entry");
+    assert_eq!(
+        decrypt(&altered_key, "master-v1", first.context(), first.envelope()).err(),
+        Some(VaultError::AuthenticationFailed)
+    );
 }

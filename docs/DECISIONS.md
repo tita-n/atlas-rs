@@ -848,5 +848,9 @@ recovery envelopes have bounded, versioned binary encodings that reject
 truncation, trailing bytes and unsupported versions. `VaultStore` writes
 ciphertext-only files atomically under a UID-owned 0700 directory with 0600
 files, uses no-follow opens, and rejects symlinked or broadly accessible
-storage. It is a record/recovery-envelope store, not yet a complete encrypted
-backup bundle. This decision does not authorize any privileged commands.
+storage. `VaultBackup` packages the recovery envelope, authenticated record
+contexts, and encrypted records in a bounded versioned bundle. The test writes
+the bundle privately, loads it, recovers the test master key by passphrase,
+and decrypts two fake records; altering record context fails GCM authentication.
+This still needs tested off-device handling and full service integration. This
+decision does not authorize any privileged commands.
