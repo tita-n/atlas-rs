@@ -9,8 +9,8 @@ use std::thread;
 use std::time::Duration;
 
 use atlas_keep::{
-    BrowserError, BrowserPolicy, ChromeBrowser, FieldKind, ModelBrowser, PrivateField,
-    SensitiveControl,
+    cdp_method_allowed, BrowserError, BrowserPolicy, ChromeBrowser, FieldKind, ModelBrowser,
+    PrivateField, SensitiveControl,
 };
 use tempfile::TempDir;
 
@@ -666,4 +666,96 @@ fn private_field_debug_redacts_value() {
     let debug = format!("{field:?}");
     assert!(debug.contains("[REDACTED]"));
     assert!(!debug.contains("fake-secret-marker"));
+}
+
+#[test]
+fn cdp_allowlist_denies_screenshot_cookie_storage_network_and_input_surfaces() {
+    for method in [
+        "Page.captureScreenshot",
+        "Page.printToPDF",
+        "Page.getCookies",
+        "Network.getCookies",
+        "Network.getAllCookies",
+        "Storage.getCookies",
+        "DOMStorage.enable",
+        "DOMStorage.getDOMStorageItems",
+        "Fetch.enable",
+        "Page.setDownloadBehavior",
+        "Input.dispatchKeyEvent",
+        "Input.dispatchMouseEvent",
+        "Runtime.callFunctionOn",
+    ] {
+        assert!(!cdp_method_allowed(method), "{method} must not be callable");
+    }
+    for method in [
+        "Browser.getVersion",
+        "Browser.setPermission",
+        "Emulation.setScriptExecutionDisabled",
+        "Input.insertText",
+        "Page.createIsolatedWorld",
+        "Page.getFrameTree",
+        "Page.navigate",
+        "Runtime.evaluate",
+    ] {
+        assert!(cdp_method_allowed(method), "{method} must be callable");
+    }
+}
+
+#[test]
+fn clipboard_access_is_denied_inside_the_keep_browser() {
+    let server = FixtureServer::start();
+    server.route(
+        "/clipboard",
+        RouteResponse::html(
+            r#"<!doctype html><html><body><div id="out"></div><script>
+              const out = document.getElementById('out');
+              const report = (name, state) => {
+                out.textContent += name + '=' + state + ' ';
+              };
+              if (navigator.clipboard) {
+                if (navigator.clipboard.readText) {
+                  navigator.clipboard.readText()
+                    .then((text) => report('read', 'ok:' + text))
+                    .catch(() => report('read', 'denied'));
+                } else {
+                  report('read', 'absent');
+                }
+                if (navigator.clipboard.writeText) {
+                  navigator.clipboard.writeText('leak')
+                    .then(() => report('write', 'ok'))
+                    .catch(() => report('write', 'denied'));
+                } else {
+                  report('write', 'absent');
+                }
+              } else {
+                report('read', 'absent');
+                report('write', 'absent');
+              }
+            </script></body></html>"#,
+        ),
+    );
+    let (_p, _s, mut browser) = browser_fixture();
+    browser
+        .navigate(&server.url("/clipboard"))
+        .expect("navigate");
+    let mut settled = None;
+    for _ in 0..30 {
+        thread::sleep(Duration::from_millis(100));
+        let text = browser.read_visible_text().expect("page text");
+        if text.contains("read=") && text.contains("write=") {
+            settled = Some(text);
+            break;
+        }
+    }
+    let text = settled.unwrap_or_else(|| browser.read_visible_text().expect("page text"));
+    assert!(
+        !text.contains("read=ok") && !text.contains("write=ok"),
+        "clipboard was reachable: {}",
+        text.as_str()
+    );
+    assert!(
+        text.contains("read=denied") || text.contains("read=absent"),
+        "clipboard read state missing: {}",
+        text.as_str()
+    );
 }

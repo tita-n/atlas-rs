@@ -8,14 +8,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use atlas_keep::{
-    begin_operation, decide_approval, finish_operation, issue_approval_code, request_approval,
-    ActionBinding, AgentAutonomy, AuditLog, AuditOutcome, AuditRecord, AuditRoute, KeepClient,
-    KeepRequest, KnownSecrets, LockReason, MasterKey, OperationError, OperationState,
-    OperationStore, Origin, SecretAction, SecretError, SecretItem, SecretKind, SecretVault,
-    SensitiveControl, Vault, VaultContext, VaultSessionError, VaultStore, WorkflowError,
-    MASTER_KEY_CREDENTIAL_NAME,
+    begin_operation, capture_secret_item, decide_approval, finish_operation, issue_approval_code,
+    request_approval, ActionBinding, AgentAutonomy, AuditLog, AuditOutcome, AuditRecord,
+    AuditRoute, KeepClient, KeepRequest, KnownSecrets, LockReason, MasterKey, OperationError,
+    OperationState, OperationStore, Origin, PromptError, SecretAction, SecretError, SecretItem,
+    SecretKind, SecretPrompt, SecretVault, SensitiveControl, Vault, VaultContext,
+    VaultSessionError, VaultStore, WorkflowError, MASTER_KEY_CREDENTIAL_NAME,
 };
 use tempfile::TempDir;
+use zeroize::Zeroizing;
 
 const MASTER: [u8; 32] = [0x5a; 32];
 const OWNER: &str = "atlas-owner";
@@ -33,6 +34,36 @@ fn bind_action(
         item,
     )
     .expect("binding")
+}
+
+struct FixedPrompt(String);
+
+impl SecretPrompt for FixedPrompt {
+    fn read_secret(&self, _label: &str) -> Result<Zeroizing<Vec<u8>>, PromptError> {
+        Ok(Zeroizing::new(self.0.as_bytes().to_vec()))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prompted_item(
+    value: &str,
+    id: impl Into<String>,
+    kind: SecretKind,
+    label: impl Into<String>,
+    origin: Option<Origin>,
+    username: Option<String>,
+    expiry: Option<String>,
+) -> SecretItem {
+    capture_secret_item(
+        &FixedPrompt(value.to_owned()),
+        id,
+        kind,
+        label,
+        origin,
+        username,
+        expiry,
+    )
+    .expect("captured item")
 }
 
 struct StoreFixture {
@@ -142,16 +173,15 @@ fn typed_secret_requests_are_closed_and_have_no_get_secret() {
     .expect("init vault");
     let origin = Origin::parse("https://github.com").expect("origin");
     let mut secrets = SecretVault::new(&mut vault);
-    let item = SecretItem::new(
+    let item = prompted_item(
+        "KEEP-SECRET-MARKER-12345",
         "github-login",
         SecretKind::Login,
         "GitHub login",
         Some(origin.clone()),
         Some("titan-user-name".to_owned()),
         None,
-        "KEEP-SECRET-MARKER-12345",
-    )
-    .expect("secret item");
+    );
     let reference = secrets.add_item(item).expect("add item");
     assert_eq!(reference.id, "github-login");
     assert_eq!(reference.label, "GitHub login");
@@ -177,16 +207,15 @@ fn typed_secret_requests_are_closed_and_have_no_get_secret() {
     assert!(debug_item.contains("[REDACTED]"));
     drop(loaded);
 
-    let card = SecretItem::new(
+    let card = prompted_item(
+        "4111111111114417",
         "card-main",
         SecretKind::Card,
         "Main card",
         Some(Origin::parse("https://shop.example").expect("shop")),
         None,
         Some("12/29".to_owned()),
-        "4111111111114417",
-    )
-    .expect("card");
+    );
     let card_ref = secrets.add_item(card).expect("add card");
     assert_eq!(card_ref.card_last4.as_deref(), Some("4417"));
     let card_json = serde_json::to_string(&card_ref).expect("card json");
@@ -195,18 +224,15 @@ fn typed_secret_requests_are_closed_and_have_no_get_secret() {
     assert!(card_json.contains("4417"));
 
     assert!(matches!(
-        secrets.add_item(
-            SecretItem::new(
-                "github-login",
-                SecretKind::Login,
-                "duplicate",
-                Some(origin),
-                None,
-                None,
-                "other",
-            )
-            .expect("item")
-        ),
+        secrets.add_item(prompted_item(
+            "other",
+            "github-login",
+            SecretKind::Login,
+            "duplicate",
+            Some(origin),
+            None,
+            None,
+        )),
         Err(SecretError::DuplicateItem)
     ));
     assert!(matches!(
@@ -1037,16 +1063,15 @@ fn keep_socket_lists_only_references_and_denies_forged_requests_after_lock() {
         now,
     )
     .expect("vault");
-    let item = SecretItem::new(
+    let item = prompted_item(
+        "KEEP-SOCKET-SECRET-MARKER",
         "github-login",
         SecretKind::Login,
         "GitHub login",
         Some(Origin::parse("https://github.com").expect("origin")),
         Some("titan-user-name".to_owned()),
         None,
-        "KEEP-SOCKET-SECRET-MARKER",
-    )
-    .expect("item");
+    );
     SecretVault::new(&mut vault)
         .add_item(item)
         .expect("add secret");

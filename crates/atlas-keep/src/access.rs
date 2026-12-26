@@ -17,10 +17,13 @@ pub const RECOVERY_CONTEXT_PURPOSE: &str = "recovery";
 /// Environment variable systemd sets to the read-only credential directory.
 pub const CREDENTIALS_DIRECTORY_ENV: &str = "CREDENTIALS_DIRECTORY";
 
-#[derive(Debug, Error)]
+/// Prompt failures deliberately carry no payload. A caller-supplied reason
+/// could contain keyed input or terminal output and must never reach logs,
+/// model errors, or Debug representations.
+#[derive(Debug, Error, PartialEq, Eq)]
 pub enum PromptError {
-    #[error("secret prompt is unavailable: {0}")]
-    Unavailable(String),
+    #[error("secret prompt is unavailable")]
+    Unavailable,
 }
 
 /// Owner-only prompt abstraction. Implementations must read without echo and
@@ -36,9 +39,8 @@ pub struct TerminalPrompt;
 
 impl SecretPrompt for TerminalPrompt {
     fn read_secret(&self, label: &str) -> Result<Zeroizing<Vec<u8>>, PromptError> {
-        let mut value = rpassword::prompt_password(format!("{label}: ")).map_err(|_| {
-            PromptError::Unavailable("terminal secret input could not be read".to_owned())
-        })?;
+        let mut value = rpassword::prompt_password(format!("{label}: "))
+            .map_err(|_| PromptError::Unavailable)?;
         let bytes = Zeroizing::new(value.as_bytes().to_vec());
         value.zeroize();
         Ok(bytes)

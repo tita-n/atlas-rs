@@ -146,7 +146,7 @@ until that check is actually performed.
 - [ ] `KEEP-02` Specify Keep's encrypted-at-rest envelope vault, isolated daemon/user, TPM2/passphrase key sealing, idle/suspend/screen-lock behavior, rotation, and encrypted recovery backup.
 - [x] `KEEP-03` Enforce typed secret actions, authenticated peer-credential sockets, one-use operation state, exact origin/item/action/task approvals, code-based sensitive-action approvals, and append-only value-free audit.
 - [x] `KEEP-04` Implement isolated browser secret entry and a model browser API that cannot access scripts, devtools, cookies, storage, secret values, or browser screenshots; fail closed on frame, shadow-root, navigation, focus, or document changes.
-- [ ] `KEEP-05` Keep email/SMS codes, reset links, card CVV, and all secret values out of model requests, outputs, logs, memory, clipboard, screenshots, errors, and speech; enter secrets only through Keep's masked prompt.
+- [x] `KEEP-05` Keep email/SMS codes, reset links, card CVV, and all secret values out of model requests, outputs, logs, memory, clipboard, screenshots, errors, and speech; enter secrets only through Keep's masked prompt.
 - [ ] `KEEP-06` Payments require fresh approval at every autonomy level, show merchant/domain/amount/card, request CVV each time without storing it, enforce limits, and provide a stop switch.
 - [ ] `KEEP-07` Prove in a throwaway VM using unique fake-secret markers against injection, lookalike domains, hostile frames/shadow DOM, redirects, echo/encoding/splitting, script/cookie/screenshot/clipboard/shell/socket access, crash ambiguity, wrong keys, and forged requests; scan every model request and persistence/output surface for markers.
 

@@ -1082,3 +1082,56 @@ listeners from exfiltrating typed values to cookies or web storage.
 Verification: `cargo test -p atlas-keep --test browser` 11 passed; full
 workspace `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
 `cargo test` -> `passed=262 failed=0`.
+
+## D055 — Keep non-disclosure layer: one conservative classifier in front of every model-facing surface
+
+Every model-facing boundary in `atlas-keep` now routes through one module
+(`non_disclosure`) with a deliberately conservative classifier:
+
+- Classification order: reset/magic/verification links (URL shapes and
+  phrases), card-number shapes (13-19 digits ignoring spaces/hyphens), CVV
+  and card-security-code contexts, code phrases (a 3-8 digit run makes it
+  `EmailOrSmsCode`, otherwise `Uncertain`), then uncertain
+  verification/token/2FA/login mentions. A bare standalone 4-8 digit token is
+  also `Uncertain`: banks send SMS containing only the code, and the spec says
+  to hide the message if unsure.
+- `KnownSecrets` (second layer after suppressing observations) scans plain,
+  standard and URL-safe base64 (padded and unpadded), hex lower/upper,
+  percent-encoded upper/lower, and separator-split forms (spaces, hyphens,
+  underscores, dots, colons, slashes, backslashes, pipes, commas, semicolons,
+  tildes, plus, star).
+- Model requests: hidden messages are dropped, never masked or sent.
+  `SanitizedModelRequest`'s only serializable form is visible messages plus a
+  `hidden_count`; hidden text and reasons stay local and zeroize on drop;
+  `Debug` prints counts only.
+- Model outputs and speech fail closed with fixed payload-free error strings
+  rather than returning masked text, because a missed mask would disclose.
+- Logs and diagnostics replace the whole line with `[REDACTED]`; `scrub_output`
+  suppresses the entire tool output on any hit (masking could let a caller
+  reconstruct a split echo) and now also rejects code-shaped output.
+- Errors: `PromptError` carries no caller text (fixed
+  `secret prompt is unavailable`); `SecretEntryError`, `NonDisclosureError`,
+  and `BrowserError` variants are fixed strings or numeric codes only.
+- Entry: `SecretItem::new` is `pub(crate)`, so plaintext items can only be
+  created through the masked owner prompt (`capture_secret_item` /
+  `prompt_secret_value`) or by decrypting a stored vault record.
+- Browser: the CDP client enforces a closed method allowlist
+  (`cdp_method_allowed`, checked in `call_inner` before any send) with no
+  screenshot, PDF, cookie, storage, network, download or input-event-dispatch
+  method, and denies `clipboard-read`/`clipboard-write` permissions at launch.
+
+Deliberate over-blocking: any bare 4-8 digit standalone number in a
+model-facing surface is treated as a possible code (a year like `2026` is
+collateral). "Hide if unsure" wins over convenience; loosening requires an
+explicit user decision.
+
+Memory: no memory store exists yet (Phase 5), so nothing can persist a code
+today. These sanitizers are the mandatory boundary for future memory ingestion
+(P5-02), and Keep's own persistence (vault ciphertext, ops, value-free audit)
+is proven marker-free by the vault-file scan tests.
+
+Verification: `cargo test -p atlas-keep --test non_disclosure` 7 passed;
+`cargo test -p atlas-keep --test browser` 13 passed (real headless Chrome,
+including clipboard denial and the CDP allowlist); full workspace
+`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+`cargo test` -> `passed=271 failed=0`.

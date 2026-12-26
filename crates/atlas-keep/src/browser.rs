@@ -27,6 +27,35 @@ const MAX_NON_SECRET_BYTES: usize = 4096;
 const MAX_PRIVATE_FIELD_BYTES: usize = 4096;
 const MAX_PAGE_TEXT_BYTES: usize = 256 * 1024;
 
+/// Closed set of DevTools methods Keep can ever issue over its private pipe.
+/// There is no method for screenshots, cookies, web storage, downloads,
+/// clipboard access, fetch interception, or arbitrary script execution in the
+/// page's main world.
+const ALLOWED_CDP_METHODS: &[&str] = &[
+    "Browser.getVersion",
+    "Browser.setPermission",
+    "DOM.enable",
+    "DOM.getDocument",
+    "Emulation.setScriptExecutionDisabled",
+    "Input.insertText",
+    "Page.createIsolatedWorld",
+    "Page.enable",
+    "Page.getFrameTree",
+    "Page.navigate",
+    "Runtime.enable",
+    "Runtime.evaluate",
+    "Target.attachToTarget",
+    "Target.getTargets",
+];
+
+/// Returns true only for the closed set of DevTools methods Keep may issue
+/// over its private pipe. Screenshots, cookies, web storage, downloads,
+/// network interception, and input-event synthesis (usable for clipboard
+/// shortcuts) have no allowed method, so those capabilities do not exist.
+pub fn cdp_method_allowed(method: &str) -> bool {
+    ALLOWED_CDP_METHODS.contains(&method)
+}
+
 #[derive(Debug, Error)]
 pub enum BrowserError {
     #[error("browser process could not be started")]
@@ -347,6 +376,12 @@ impl CdpClient {
         client.call("Page.enable", json!({}))?;
         client.call("Runtime.enable", json!({}))?;
         client.call("DOM.enable", json!({}))?;
+        for permission in ["clipboard-read", "clipboard-write"] {
+            client.call_browser(
+                "Browser.setPermission",
+                json!({"permission": {"name": permission}, "setting": "denied"}),
+            )?;
+        }
         Ok(client)
     }
 
@@ -365,6 +400,9 @@ impl CdpClient {
         params: Value,
         session_id: Option<&str>,
     ) -> Result<Value, BrowserError> {
+        if !cdp_method_allowed(method) {
+            return Err(BrowserError::Protocol { code: -32601 });
+        }
         self.next_id = self.next_id.wrapping_add(1);
         let id = self.next_id;
         let mut request = serde_json::Map::new();
@@ -500,6 +538,7 @@ impl ChromeBrowser {
     }
 
     pub fn navigate(&mut self, input: &str) -> Result<Origin, BrowserError> {
+        self.reject_known_input(input)?;
         let url = validate_navigation_url(input, self.policy)?;
         self.enable_scripts_for_navigation()?;
         self.frame_contexts.clear();
@@ -601,6 +640,7 @@ impl ChromeBrowser {
     }
 
     pub fn inspect_click(&mut self, selector: &str) -> Result<ClickObservation, BrowserError> {
+        self.reject_known_input(selector)?;
         let current = self
             .current_origin
             .clone()
@@ -623,6 +663,7 @@ impl ChromeBrowser {
         selector: &str,
         expected: Option<SensitiveControl>,
     ) -> Result<Option<Origin>, BrowserError> {
+        self.reject_known_input(selector)?;
         let current = self
             .current_origin
             .clone()
@@ -693,6 +734,7 @@ impl ChromeBrowser {
     }
 
     pub fn type_non_secret(&mut self, selector: &str, text: &str) -> Result<(), BrowserError> {
+        self.reject_known_input(selector)?;
         if self.secret_present || self.page_unreadable || self.reload_required {
             return Err(BrowserError::PageUnreadable);
         }
@@ -759,6 +801,12 @@ impl ChromeBrowser {
             });
         }
         for field in fields {
+            if self.known.contains(&field.selector) {
+                return Err(PrivateFillFailure {
+                    error: BrowserError::SecretDisclosureBlocked,
+                    secret_typed: false,
+                });
+            }
             if validate_selector(&field.selector).is_err()
                 || field.value.len() > MAX_PRIVATE_FIELD_BYTES
             {
@@ -962,6 +1010,13 @@ impl ChromeBrowser {
         Ok(PrivateFillReceipt {
             fields_filled: fields.len(),
         })
+    }
+
+    fn reject_known_input(&self, input: &str) -> Result<(), BrowserError> {
+        if self.known.contains(input) {
+            return Err(BrowserError::SecretDisclosureBlocked);
+        }
+        Ok(())
     }
 
     fn fail_private_entry(&mut self) {

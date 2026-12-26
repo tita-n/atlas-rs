@@ -69,7 +69,9 @@ pub struct SecretItem {
 }
 
 impl SecretItem {
-    pub fn new(
+    /// Only Keep-internal code may construct an item from plaintext; external
+    /// callers must use the masked owner prompt and stored-item loading paths.
+    pub(crate) fn new(
         id: impl Into<String>,
         kind: SecretKind,
         label: impl Into<String>,
@@ -466,7 +468,7 @@ impl KnownSecrets {
                     .iter()
                     .map(|character| regex::escape(&character.to_string()))
                     .collect::<Vec<_>>()
-                    .join(r"[\s._:/\\-]*");
+                    .join(r"[\s._:/\\|,;~+*\-]*");
                 if let Ok(regex) = regex::Regex::new(&pattern) {
                     masked = regex.replace_all(&masked, "[REDACTED]").into_owned();
                 }
@@ -476,22 +478,28 @@ impl KnownSecrets {
     }
 }
 
+fn is_separator(character: char) -> bool {
+    character.is_whitespace()
+        || matches!(
+            character,
+            '-' | '_' | '.' | ':' | '/' | '\\' | '|' | ',' | ';' | '~' | '+' | '*'
+        )
+}
+
 fn normalize_separators(text: &str) -> String {
     text.chars()
-        .filter(|character| {
-            !matches!(
-                character,
-                ' ' | '\t' | '\r' | '\n' | '-' | '_' | '.' | ':' | '/' | '\\'
-            )
-        })
+        .filter(|character| !is_separator(*character))
         .collect()
 }
 
 fn encoded_variants(secret: &str) -> Vec<String> {
     let bytes = secret.as_bytes();
-    let mut variants = Vec::new();
-    variants.push(base64_encode(bytes, false));
-    variants.push(base64_encode(bytes, true));
+    let mut variants = vec![
+        base64_encode(bytes, false, true),
+        base64_encode(bytes, false, false),
+        base64_encode(bytes, true, true),
+        base64_encode(bytes, true, false),
+    ];
     let mut hex_lower = String::with_capacity(bytes.len() * 2);
     let mut hex_upper = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -500,21 +508,26 @@ fn encoded_variants(secret: &str) -> Vec<String> {
     }
     variants.push(hex_lower);
     variants.push(hex_upper);
-    let mut percent = String::new();
+    let mut percent_upper = String::new();
+    let mut percent_lower = String::new();
     for byte in bytes {
         if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'.' | b'_' | b'~') {
-            percent.push(*byte as char);
+            percent_upper.push(*byte as char);
+            percent_lower.push(*byte as char);
         } else {
-            percent.push_str(&format!("%{byte:02X}"));
+            percent_upper.push_str(&format!("%{byte:02X}"));
+            percent_lower.push_str(&format!("%{byte:02x}"));
         }
     }
-    variants.push(percent);
+    variants.push(percent_upper);
+    variants.push(percent_lower);
+    variants.retain(|variant| !variant.is_empty());
     variants.sort();
     variants.dedup();
     variants
 }
 
-fn base64_encode(bytes: &[u8], url_safe: bool) -> String {
+fn base64_encode(bytes: &[u8], url_safe: bool, padded: bool) -> String {
     let alphabet: &[u8; 64] = if url_safe {
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
     } else {
@@ -530,12 +543,12 @@ fn base64_encode(bytes: &[u8], url_safe: bool) -> String {
         output.push(alphabet[((combined >> 12) & 63) as usize] as char);
         if chunk.len() > 1 {
             output.push(alphabet[((combined >> 6) & 63) as usize] as char);
-        } else if !url_safe {
+        } else if padded {
             output.push('=');
         }
         if chunk.len() > 2 {
             output.push(alphabet[(combined & 63) as usize] as char);
-        } else if !url_safe {
+        } else if padded {
             output.push('=');
         }
     }
@@ -552,7 +565,7 @@ pub fn scrub_output(
 ) -> Result<Zeroizing<String>, SecretError> {
     let bounded = &output[..output.len().min(max_bytes)];
     let text = String::from_utf8_lossy(bounded);
-    if known.contains(&text) {
+    if known.contains(&text) || crate::non_disclosure::classify_sensitive_message(&text).is_some() {
         let mut zeroized = Zeroizing::new(String::new());
         zeroized.zeroize();
         return Err(SecretError::InvalidField);

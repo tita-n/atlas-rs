@@ -11,6 +11,7 @@ mod audit;
 mod browser;
 mod daemon;
 mod harden;
+mod non_disclosure;
 mod operation;
 mod origin;
 mod paths;
@@ -26,8 +27,8 @@ pub use access::{
 };
 pub use audit::{AuditError, AuditLog, AuditOutcome, AuditRecord, AuditRoute};
 pub use browser::{
-    BrowserError, BrowserPolicy, ChromeBrowser, ClickObservation, FieldKind, ModelBrowser,
-    PrivateField, PrivateFillFailure, PrivateFillReceipt,
+    cdp_method_allowed, BrowserError, BrowserPolicy, ChromeBrowser, ClickObservation, FieldKind,
+    ModelBrowser, PrivateField, PrivateFillFailure, PrivateFillReceipt,
 };
 pub use daemon::{
     harden_before_start, run_daemon, DaemonConfig, DaemonError, KeepClient, KeepClientError,
@@ -35,6 +36,12 @@ pub use daemon::{
     KEEP_PROTOCOL_VERSION, MAX_REQUEST_BYTES, SOCKET_FILE_NAME,
 };
 pub use harden::{disable_core_dumps, harden_process, lock_process_memory, HardenError};
+pub use non_disclosure::{
+    capture_secret_item, classify_sensitive_message, contains_card_number_shape,
+    filter_message_for_model, prompt_secret_value, sanitize_model_output, sanitize_model_request,
+    sanitize_speech, scrub_diagnostic, write_diagnostic_line, FilteredMessage, HiddenReason,
+    NonDisclosureError, SanitizedModelRequest, SecretEntryError,
+};
 pub use operation::{
     approval_required, ActionBinding, AgentAutonomy, ApprovalChallenge, ApprovalRecord,
     ApprovalStatus, ApprovalSummary, OperationError, OperationRecord, OperationState,
