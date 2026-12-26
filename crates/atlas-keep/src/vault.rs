@@ -68,9 +68,13 @@ impl MasterKey {
         }
         let directory = Path::new(directory);
         let directory_metadata = fs::symlink_metadata(directory)?;
+        // systemd places credentials in a root-owned 0500 directory (0550
+        // after adding the unit user's ACL, which appears as the group mask
+        // bits). Accept that layout while still refusing group-write and any
+        // permissions for other users.
         if !directory_metadata.file_type().is_dir()
             || (directory_metadata.uid() != geteuid().as_raw() && directory_metadata.uid() != 0)
-            || directory_metadata.permissions().mode() & 0o077 != 0
+            || directory_metadata.permissions().mode() & 0o027 != 0
         {
             return Err(KeyLoadError::UnsafeCredentialDirectory);
         }
