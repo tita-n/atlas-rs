@@ -5,6 +5,9 @@ use std::path::Path;
 use atlas_core::paths::{ensure_private_file, PathError};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
+mod memory;
+pub use memory::{MessageRole, StoredMessage};
+
 pub const SCHEMA_VERSION: u32 = 2;
 
 pub const REQUIRED_TABLES: [&str; 10] = [
@@ -415,6 +418,10 @@ pub enum MemoryError {
     MissingApproval { id: i64 },
     #[error("audit event fields must be non-empty and contain no control characters")]
     InvalidAuditEvent,
+    #[error("invalid message: {reason}")]
+    InvalidMessage { reason: &'static str },
+    #[error("message row {id} disappeared after insert")]
+    MissingMessage { id: i64 },
 }
 
 #[cfg(test)]
