@@ -127,6 +127,20 @@ impl Agent {
             .await
     }
 
+    /// Runs a turn with an assembled system prompt (personality, relevant
+    /// memory, corrections) before the user message.
+    pub async fn run_with_system_prompt(
+        &self,
+        system_prompt: &str,
+        user_input: &str,
+    ) -> Result<AgentResult, AgentError> {
+        self.run_with_context(vec![
+            Message::text(Role::System, system_prompt),
+            Message::text(Role::User, user_input),
+        ])
+        .await
+    }
+
     /// Runs the model/tool loop, then checks caller-declared acceptance
     /// evidence against real workspace state. Failed checks are surfaced in
     /// the returned answer so an unsupported "done" claim is not presented as

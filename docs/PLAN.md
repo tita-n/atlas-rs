@@ -99,12 +99,12 @@ until that check is actually performed.
 
 ## Phase 5: Memory and personality
 
-- [ ] `P5-01` One continuous conversation with no sessions to manage.
-- [ ] `P5-02` Store a fact only if it quotes the user's actual words; validate the quote exists in user text.
-- [ ] `P5-03` Store corrections and inject them when relevant so mistakes do not repeat.
-- [ ] `P5-04` User can view, edit, and delete memory; import from old Atlas.
-- [ ] `P5-05` Editable personality file; tone adapts to user's wording (rushed means short).
-- [ ] `P5-PROOF` "Say OK." stores zero facts, and a correction holds after restart.
+- [x] `P5-01` One continuous conversation with no sessions to manage.
+- [x] `P5-02` Store a fact only if it quotes the user's actual words; validate the quote exists in user text.
+- [x] `P5-03` Store corrections and inject them when relevant so mistakes do not repeat.
+- [x] `P5-04` User can view, edit, and delete memory; import from old Atlas.
+- [x] `P5-05` Editable personality file; tone adapts to user's wording (rushed means short).
+- [x] `P5-PROOF` "Say OK." stores zero facts, and a correction holds after restart.
 
 ## Phase 6: Voice
 

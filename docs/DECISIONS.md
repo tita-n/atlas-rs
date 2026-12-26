@@ -1236,3 +1236,36 @@ warnings`, `cargo test` -> `passed=280 failed=0`. The owner then ran the undo
 block supplied with the install instructions; the unit, binary, config, state,
 and runtime dirs were removed, so the live service is intentionally not left
 running.
+
+## D058 — Phase 5 memory and personality
+
+- Conversation: one continuous `messages` table with no session partition or
+  session id; restart ordering is preserved by persistent row ids.
+- Facts are conservative: a candidate stores only when its quote is normalized
+  whitespace/case-insensitively present in the source user message and contains
+  at least one word with four or more alphanumeric characters. This makes
+  `"Say OK."`/`"OK"` and model-invented facts fail closed while allowing normal
+  self-statements. Duplicate key/value facts are not reinserted.
+- Corrections store the assistant original, the owner correction, a user-text
+  quote, derived trigger terms, and source message id (migration 0003).
+  `prepare_turn_prompt` injects personality, relevant facts, and corrections
+  relevant to the current user message. Restart does not bypass injection.
+- Legacy import is read-only on the old Atlas SQLite file and only imports
+  facts/corrections backed by a quote in an old user message; unbacked rows are
+  skipped and reimport is idempotent for messages and duplicate values.
+- Personality lives in the editable owner-only 0600 text file
+  `config/atlas/personality.md`, created with a default on first use and never
+  overwritten after owner edits. Tone detection is intentionally small and
+  conservative: explicit rushed phrasing adds guidance for very short replies
+  (one or two short sentences); normal wording does not.
+- Agent wiring: `Agent::run_with_system_prompt` places an assembled system
+  prompt before the user message while keeping `run_with_context`'s existing
+  caller-instruction preservation. The daemon does not yet assemble live turns
+  from the database; Phase 5 proof verifies the memory API and the agent request
+  path separately together.
+
+Verification: full workspace `cargo fmt --check`, `cargo clippy --all-targets
+-- -D warnings`, and `cargo test` -> `passed=291 failed=0`. Phase 5 tests live in
+`crates/atlas-memory/tests/memory_phase5.rs`,
+`crates/atlas-agent/tests/memory_prompt.rs`, and
+`crates/atlas-cli/tests/memory.rs`.
