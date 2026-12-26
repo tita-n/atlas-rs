@@ -908,3 +908,32 @@ limits. Full workspace checks passed: `cargo fmt --check`,
 `cargo clippy --all-targets -- -D warnings`, `cargo test` ->
 `passed=229 failed=0`. This is process hardening only; the Keep service unit
 and lock-event daemon wiring remain open.
+
+## D051 — Transactional full-vault key rotation
+
+`VaultStore` now keeps the encrypted envelopes in a private `data` directory
+inside the private vault root. `Vault::rotate_master_key` verifies the current
+key check and requires exactly one owner-matching context for every stored
+record. It re-encrypts every record and the key check under the new 32-byte
+master key and key ID. When a standalone recovery envelope or encrypted backup
+exists, rotation requires `RecoveryRotation` passphrase input, verifies that
+passphrase against the existing recovery envelope(s) and old key, and
+re-wraps only the new key. Backup entries are re-encrypted with their embedded
+contexts and the backup's recovery context is preserved. Unchanged key/key ID,
+missing or duplicate contexts, wrong keys, wrong recovery phrases, and locked
+sessions fail closed without changing the live store.
+
+Rotation never requires write access outside the vault root: it creates a
+0700 `.rotate-*` sibling inside the vault root, writes a complete new
+`data` tree, fsyncs it, then atomically exchanges the sibling and live `data`
+directory with Linux `renameat2(RENAME_EXCHANGE)`. Only after the exchange
+does the in-memory session adopt the new key and key ID; the retired tree is
+removed best-effort and any crash-left staging directory is cleaned on the next
+`VaultStore::open`. Unexpected root entries and symlinked/insecure staging
+entries fail closed. Rotation tests cover full record/recovery/backup rotation,
+old-key denial, new-key recovery, byte-identical rollback on failures,
+stale-staging cleanup, unexpected-root rejection, invalid key IDs/owners, and
+locked-session refusal. Full workspace checks passed: `cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings`, `cargo test` ->
+`passed=233 failed=0`. TPM service provisioning and recovery-prompt failover
+remain open.

@@ -13,8 +13,8 @@ mod vault;
 pub use harden::{disable_core_dumps, harden_process, lock_process_memory, HardenError};
 pub use storage::{StoreError, VaultStore};
 pub use vault::{
-    KeyLoadError, LockPolicy, LockReason, MasterKey, Vault, VaultEvent, VaultSessionError,
-    DEFAULT_IDLE_LOCK_TIMEOUT, MASTER_KEY_CREDENTIAL_NAME,
+    KeyLoadError, LockPolicy, LockReason, MasterKey, RecoveryRotation, RotationReport, Vault,
+    VaultEvent, VaultSessionError, DEFAULT_IDLE_LOCK_TIMEOUT, MASTER_KEY_CREDENTIAL_NAME,
 };
 
 const RECOVERY_PBKDF2_ITERATIONS: u32 = 600_000;
@@ -495,9 +495,7 @@ pub fn encrypt(
 ) -> Result<EncryptedEnvelope, VaultError> {
     let key_id = key_id.into();
     validate_master_key(master_key)?;
-    if key_id.is_empty() || key_id.len() > MAX_KEY_ID_BYTES || key_id.as_bytes().contains(&0) {
-        return Err(VaultError::InvalidContext);
-    }
+    validate_key_id(&key_id)?;
 
     let mut data_key = Zeroizing::new([0_u8; 32]);
     let mut key_nonce = [0_u8; 12];
@@ -678,6 +676,13 @@ fn take<'a>(bytes: &'a [u8], cursor: &mut usize, length: usize) -> Result<&'a [u
     let value = bytes.get(*cursor..end).ok_or(VaultError::InvalidEnvelope)?;
     *cursor = end;
     Ok(value)
+}
+
+pub(crate) fn validate_key_id(key_id: &str) -> Result<(), VaultError> {
+    if key_id.is_empty() || key_id.len() > MAX_KEY_ID_BYTES || key_id.as_bytes().contains(&0) {
+        return Err(VaultError::InvalidContext);
+    }
+    Ok(())
 }
 
 fn validate_master_key(master_key: &[u8]) -> Result<(), VaultError> {

@@ -36,7 +36,7 @@ fn vault_verifies_key_before_use_and_blocks_wrong_or_locked_access() {
         .put_record(&record, marker, now)
         .expect("store test record");
 
-    let key_check_path = root.join("master-key-check.akc");
+    let key_check_path = root.join("data/master-key-check.akc");
     assert_eq!(
         fs::metadata(&key_check_path)
             .expect("key check metadata")
@@ -49,7 +49,7 @@ fn vault_verifies_key_before_use_and_blocks_wrong_or_locked_access() {
     assert!(!key_check_bytes
         .windows(master.len())
         .any(|window| window == master));
-    let record_path = root.join("login-1.akv");
+    let record_path = root.join("data/login-1.akv");
     let record_bytes = fs::read(&record_path).expect("record bytes");
     assert!(!record_bytes
         .windows(marker.len())
@@ -158,7 +158,7 @@ fn vault_refuses_to_overwrite_a_record_it_cannot_verify() {
 
     let foreign_envelope =
         encrypt(&foreign, "master-v1", &record, b"foreign").expect("foreign envelope");
-    let record_path = root.join("login-2.akv");
+    let record_path = root.join("data/login-2.akv");
     fs::write(
         &record_path,
         foreign_envelope.to_bytes().expect("encode foreign"),

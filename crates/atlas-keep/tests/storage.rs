@@ -36,8 +36,13 @@ fn private_store_persists_only_encrypted_value_and_recovery_envelopes() {
         .permissions()
         .mode()
         & 0o777;
-    let record_path = root.join("record-1.akv");
-    let recovery_path = root.join("recovery.akr");
+    let data_mode = fs::metadata(root.join("data"))
+        .expect("store data metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    let record_path = root.join("data/record-1.akv");
+    let recovery_path = root.join("data/recovery.akr");
     for path in [&record_path, &recovery_path] {
         let metadata = fs::metadata(path).expect("envelope metadata");
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
@@ -45,6 +50,7 @@ fn private_store_persists_only_encrypted_value_and_recovery_envelopes() {
         assert!(!bytes.windows(marker.len()).any(|window| window == marker));
     }
     assert_eq!(root_mode, 0o700);
+    assert_eq!(data_mode, 0o700);
 
     let persisted_value = store.load_record("record-1").expect("load value");
     let persisted_recovery = store.load_recovery().expect("load recovery");
@@ -91,7 +97,7 @@ fn private_store_rejects_unsafe_directories_files_and_record_ids() {
     ));
     let target = temp.path().join("target");
     fs::write(&target, b"untouched").expect("target");
-    symlink(&target, safe_root.join("record-1.akv")).expect("symlink envelope");
+    symlink(&target, safe_root.join("data/record-1.akv")).expect("symlink envelope");
     assert!(matches!(
         store.load_record("record-1"),
         Err(StoreError::UnsafeFile)
@@ -146,7 +152,7 @@ fn encrypted_backup_restores_records_without_tpm_and_is_stored_privately() {
     assert!(!encoded.windows(master.len()).any(|window| window == master));
     store.store_backup(&backup).expect("store backup");
 
-    let path = temp.path().join("vault/recovery-backup.akb");
+    let path = temp.path().join("vault/data/recovery-backup.akb");
     assert_eq!(
         fs::metadata(path)
             .expect("backup metadata")

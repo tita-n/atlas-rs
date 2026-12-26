@@ -1,17 +1,22 @@
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use nix::fcntl::{renameat2, RenameFlags, AT_FDCWD};
 use nix::unistd::geteuid;
+use ring::rand::SecureRandom;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::{
-    decrypt, encrypt, EncryptedEnvelope, StoreError, VaultContext, VaultError, VaultStore,
+    decrypt, encrypt, open_recovery_key, seal_recovery_key, validate_key_id, BackupEntry,
+    EncryptedEnvelope, RecoveryEnvelope, StoreError, VaultBackup, VaultContext, VaultError,
+    VaultStore,
 };
 
 pub const MASTER_KEY_CREDENTIAL_NAME: &str = "atlas-keep-master-key";
@@ -114,6 +119,57 @@ pub enum VaultSessionError {
     KeyMismatch,
     #[error("idle lock timeout must be greater than zero")]
     InvalidIdleTimeout,
+    #[error("rotation must provide exactly one context for every stored record")]
+    RotationContextMismatch,
+    #[error("rotation requires updating the existing recovery envelope")]
+    RecoveryUpdateRequired,
+    #[error("rotation must use a different key identifier and key")]
+    RotationKeyUnchanged,
+}
+
+/// Passphrase input used to re-wrap the new master key while rotating an
+/// existing vault. The passphrase is borrowed only for the rotation call.
+pub struct RecoveryRotation<'a> {
+    passphrase: &'a [u8],
+    context: VaultContext,
+}
+
+impl<'a> RecoveryRotation<'a> {
+    pub fn new(passphrase: &'a [u8], context: VaultContext) -> Self {
+        Self {
+            passphrase,
+            context,
+        }
+    }
+
+    pub fn passphrase(&self) -> &[u8] {
+        self.passphrase
+    }
+
+    pub fn context(&self) -> &VaultContext {
+        &self.context
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RotationReport {
+    records_rotated: usize,
+    backup_entries_rotated: usize,
+    recovery_updated: bool,
+}
+
+impl RotationReport {
+    pub fn records_rotated(&self) -> usize {
+        self.records_rotated
+    }
+
+    pub fn backup_entries_rotated(&self) -> usize {
+        self.backup_entries_rotated
+    }
+
+    pub fn recovery_updated(&self) -> bool {
+        self.recovery_updated
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,7 +267,7 @@ impl Vault {
         let context = key_check_context(&owner)?;
         let envelope = load_key_check(&store)?;
         let key_id = envelope.key_id().to_owned();
-        verify_key_check(&key_id, &key, &context, &envelope)?;
+        verify_key_check(&key_id, &key.as_bytes()[..], &context, &envelope)?;
         Ok(Self {
             store,
             owner,
@@ -253,11 +309,52 @@ impl Vault {
         if envelope.key_id() != self.key_id {
             return Err(VaultSessionError::KeyMismatch);
         }
-        verify_key_check(&self.key_id, &key, &context, &envelope)?;
+        verify_key_check(&self.key_id, &key.as_bytes()[..], &context, &envelope)?;
         self.master = Some(key.bytes);
         self.last_activity = Some(now);
         self.lock_reason = None;
         Ok(())
+    }
+
+    /// Re-encrypts the entire vault under a new master key and key identifier.
+    ///
+    /// A complete replacement data directory is staged inside the private
+    /// vault root and atomically exchanged with the live directory. Any
+    /// validation, authentication, or I/O failure before the exchange leaves
+    /// the old vault bytes and the in-memory session unchanged. Existing
+    /// recovery files must be re-wrapped with `recovery` so they recover the
+    /// new key, never the retired key.
+    pub fn rotate_master_key(
+        &mut self,
+        new_key: MasterKey,
+        new_key_id: impl Into<String>,
+        contexts: &[VaultContext],
+        recovery: Option<RecoveryRotation<'_>>,
+        now: Instant,
+    ) -> Result<RotationReport, VaultSessionError> {
+        let new_key_id = new_key_id.into();
+        validate_key_id(&new_key_id)?;
+        {
+            let old_key = self.master.as_ref().ok_or(VaultSessionError::Locked)?;
+            if new_key_id == self.key_id || new_key.as_bytes()[..] == old_key[..] {
+                return Err(VaultSessionError::RotationKeyUnchanged);
+            }
+            let report = rotate_store(
+                &self.store,
+                &self.owner,
+                &old_key[..],
+                &self.key_id,
+                &new_key,
+                &new_key_id,
+                contexts,
+                recovery.as_ref(),
+            )?;
+            self.master = Some(new_key.bytes);
+            self.key_id = new_key_id;
+            self.last_activity = Some(now);
+            self.lock_reason = None;
+            Ok(report)
+        }
     }
 
     pub fn put_record(
@@ -362,14 +459,218 @@ fn load_key_check(store: &VaultStore) -> Result<EncryptedEnvelope, VaultSessionE
 
 fn verify_key_check(
     key_id: &str,
-    key: &MasterKey,
+    key: &[u8],
     context: &VaultContext,
     envelope: &EncryptedEnvelope,
 ) -> Result<(), VaultSessionError> {
-    let plaintext = decrypt(key.as_bytes(), key_id, context, envelope)
-        .map_err(|_| VaultSessionError::KeyMismatch)?;
+    let plaintext =
+        decrypt(key, key_id, context, envelope).map_err(|_| VaultSessionError::KeyMismatch)?;
     if plaintext.as_slice() != KEY_CHECK_MARKER {
         return Err(VaultSessionError::KeyMismatch);
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rotate_store(
+    store: &VaultStore,
+    owner: &str,
+    old_key: &[u8],
+    old_key_id: &str,
+    new_key: &MasterKey,
+    new_key_id: &str,
+    contexts: &[VaultContext],
+    recovery: Option<&RecoveryRotation<'_>>,
+) -> Result<RotationReport, VaultSessionError> {
+    let check_context = key_check_context(owner)?;
+    let old_check = load_key_check(store)?;
+    if old_check.key_id() != old_key_id {
+        return Err(VaultSessionError::KeyMismatch);
+    }
+    verify_key_check(old_key_id, old_key, &check_context, &old_check)?;
+
+    let mut record_contexts = BTreeMap::new();
+    for context in contexts {
+        if context.owner() != owner {
+            return Err(VaultError::InvalidContext.into());
+        }
+        if record_contexts.insert(context.record(), context).is_some() {
+            return Err(VaultSessionError::RotationContextMismatch);
+        }
+    }
+    let record_ids = store.list_record_ids()?;
+    if record_ids.len() != record_contexts.len()
+        || record_ids
+            .iter()
+            .any(|id| !record_contexts.contains_key(id.as_str()))
+    {
+        return Err(VaultSessionError::RotationContextMismatch);
+    }
+
+    let old_recovery = match store.load_recovery() {
+        Ok(envelope) => Some(envelope),
+        Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let old_backup = match store.load_backup() {
+        Ok(backup) => Some(backup),
+        Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if (old_recovery.is_some() || old_backup.is_some()) && recovery.is_none() {
+        return Err(VaultSessionError::RecoveryUpdateRequired);
+    }
+
+    let mut standalone_new_recovery = None;
+    if let Some(old_recovery) = &old_recovery {
+        let update = recovery.ok_or(VaultSessionError::RecoveryUpdateRequired)?;
+        verify_recovery_update(old_recovery, update, old_key)?;
+        standalone_new_recovery = Some(seal_recovery_key(
+            new_key.as_bytes(),
+            update.passphrase(),
+            update.context(),
+        )?);
+    } else if old_backup.is_none() {
+        if let Some(update) = recovery {
+            standalone_new_recovery = Some(seal_recovery_key(
+                new_key.as_bytes(),
+                update.passphrase(),
+                update.context(),
+            )?);
+        }
+    }
+
+    let rotated_backup = if let Some(backup) = old_backup {
+        let update = recovery.ok_or(VaultSessionError::RecoveryUpdateRequired)?;
+        let recovered = open_recovery_key(
+            update.passphrase(),
+            backup.recovery_context(),
+            backup.recovery(),
+        )?;
+        if recovered.as_slice() != old_key {
+            return Err(VaultError::AuthenticationFailed.into());
+        }
+        let backup_recovery = seal_recovery_key(
+            new_key.as_bytes(),
+            update.passphrase(),
+            backup.recovery_context(),
+        )?;
+        let mut entries = Vec::with_capacity(backup.entries().len());
+        for entry in backup.entries() {
+            if entry.context().owner() != owner {
+                return Err(VaultError::InvalidContext.into());
+            }
+            let plaintext = decrypt(old_key, old_key_id, entry.context(), entry.envelope())?;
+            let envelope = encrypt(new_key.as_bytes(), new_key_id, entry.context(), &plaintext)?;
+            entries.push(BackupEntry::new(entry.context().clone(), envelope));
+        }
+        Some(VaultBackup::new(
+            backup.recovery_context().clone(),
+            backup_recovery,
+            entries,
+        )?)
+    } else {
+        None
+    };
+
+    let (staging_path, staged) = create_staging(store)?;
+    let result = (|| -> Result<RotationReport, VaultSessionError> {
+        let new_check = encrypt(
+            new_key.as_bytes(),
+            new_key_id,
+            &check_context,
+            KEY_CHECK_MARKER,
+        )?;
+        staged.store_key_check(&new_check)?;
+        for record_id in &record_ids {
+            let context = record_contexts
+                .get(record_id.as_str())
+                .ok_or(VaultSessionError::RotationContextMismatch)?;
+            let old_envelope = store.load_record(record_id)?;
+            let plaintext = decrypt(old_key, old_key_id, context, &old_envelope)?;
+            let envelope = encrypt(new_key.as_bytes(), new_key_id, context, &plaintext)?;
+            staged.store_record(record_id, &envelope)?;
+        }
+        if let Some(envelope) = &standalone_new_recovery {
+            staged.store_recovery(envelope)?;
+        }
+        if let Some(backup) = &rotated_backup {
+            staged.store_backup(backup)?;
+        }
+        File::open(staged.data_path())
+            .and_then(|dir| dir.sync_all())
+            .map_err(StoreError::Io)?;
+        renameat2(
+            AT_FDCWD,
+            store.data_path(),
+            AT_FDCWD,
+            &staging_path,
+            RenameFlags::RENAME_EXCHANGE,
+        )
+        .map_err(|error| StoreError::Io(io::Error::from_raw_os_error(error as i32)))?;
+        Ok(RotationReport {
+            records_rotated: record_ids.len(),
+            backup_entries_rotated: rotated_backup
+                .as_ref()
+                .map_or(0, |backup| backup.entries().len()),
+            recovery_updated: standalone_new_recovery.is_some() || rotated_backup.is_some(),
+        })
+    })();
+
+    match result {
+        Ok(report) => {
+            let _ = File::open(store.root()).and_then(|root| root.sync_all());
+            let _ = fs::remove_dir_all(&staging_path);
+            Ok(report)
+        }
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging_path);
+            Err(error)
+        }
+    }
+}
+
+fn verify_recovery_update(
+    envelope: &RecoveryEnvelope,
+    update: &RecoveryRotation<'_>,
+    old_key: &[u8],
+) -> Result<(), VaultSessionError> {
+    let recovered = open_recovery_key(update.passphrase(), update.context(), envelope)?;
+    if recovered.as_slice() != old_key {
+        return Err(VaultError::AuthenticationFailed.into());
+    }
+    Ok(())
+}
+
+fn create_staging(store: &VaultStore) -> Result<(PathBuf, VaultStore), VaultSessionError> {
+    let random = ring::rand::SystemRandom::new();
+    for _ in 0..8 {
+        let mut random_suffix = [0_u8; 16];
+        random.fill(&mut random_suffix).map_err(|_| {
+            StoreError::Io(io::Error::other(
+                "secure random source unavailable for rotation staging",
+            ))
+        })?;
+        let suffix = random_suffix
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let staging_path = store.root().join(format!(".rotate-{suffix}"));
+        match fs::DirBuilder::new().mode(0o700).create(&staging_path) {
+            Ok(()) => match store.open_staging(&staging_path) {
+                Ok(staged) => return Ok((staging_path, staged)),
+                Err(error) => {
+                    let _ = fs::remove_dir_all(&staging_path);
+                    return Err(error.into());
+                }
+            },
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(StoreError::Io(error).into()),
+        }
+    }
+    Err(StoreError::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique rotation staging directory",
+    ))
+    .into())
 }
