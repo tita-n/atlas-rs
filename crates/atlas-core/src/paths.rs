@@ -106,6 +106,10 @@ impl AtlasPaths {
         self.state_dir.join("autonomy.json")
     }
 
+    pub fn personality_file(&self) -> PathBuf {
+        self.config_dir.join("personality.md")
+    }
+
     pub fn autonomy_evidence_file(&self) -> PathBuf {
         self.state_dir.join("autonomy.sha256")
     }

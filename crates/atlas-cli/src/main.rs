@@ -4,10 +4,11 @@ use std::process::ExitCode;
 use atlas_cli::{Client, ClientError};
 use atlas_core::config::{Config, ProviderConfig, ProviderKind};
 use atlas_core::paths::{AtlasPaths, XdgEnv};
-use atlas_core::protocol::StatusInfo;
+use atlas_core::protocol::{MemoryRequest, MemoryResult, StatusInfo};
 use atlas_guard::autonomy::AutonomyLevel;
 use atlas_guard::autonomy_store::{AutonomyChange, AutonomyStore, EvidenceState};
 use atlas_guard::sudo_password::{SudoPassword, SudoPasswordStore};
+use atlas_memory::load_or_create_personality;
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
@@ -25,6 +26,11 @@ struct Cli {
 enum Command {
     /// Check that the Atlas daemon is reachable
     Ping,
+    /// Send one turn to the Atlas daemon and print its answer
+    Ask {
+        /// User message for this turn
+        message: String,
+    },
     /// Show the Atlas daemon status
     Status,
     /// Configure the model provider API key
@@ -46,10 +52,68 @@ enum Command {
         #[command(subcommand)]
         command: SudoPasswordCommand,
     },
+    /// View, edit, or delete remembered facts/corrections, or import old Atlas memory
+    Memory {
+        #[command(subcommand)]
+        command: MemoryCommand,
+    },
+    /// Show or locate the editable personality file
+    Personality {
+        #[command(subcommand)]
+        command: PersonalityCommand,
+    },
     /// Manage the Atlas daemon
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PersonalityCommand {
+    /// Create the personality file if needed and print its path
+    Path,
+    /// Print the current personality text
+    Show,
+}
+
+#[derive(Debug, Subcommand)]
+enum MemoryCommand {
+    /// List remembered facts and corrections
+    List,
+    /// Edit a fact's key and value
+    EditFact {
+        /// Fact id shown by `atlas memory list`
+        id: i64,
+        /// Replacement category/key
+        #[arg(long)]
+        key: String,
+        /// Replacement fact text
+        #[arg(long)]
+        value: String,
+    },
+    /// Delete a fact
+    DeleteFact {
+        /// Fact id shown by `atlas memory list`
+        id: i64,
+    },
+    /// Edit a standing correction
+    EditCorrection {
+        /// Correction id shown by `atlas memory list`
+        id: i64,
+        /// Replacement instruction
+        #[arg(long)]
+        correction: String,
+    },
+    /// Delete a standing correction
+    DeleteCorrection {
+        /// Correction id shown by `atlas memory list`
+        id: i64,
+    },
+    /// Import facts, corrections, and messages from an old Atlas SQLite database
+    Import {
+        /// Path to the old Atlas database file
+        path: std::path::PathBuf,
     },
 }
 
@@ -140,6 +204,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::SudoPassword { command } => {
             run_sudo_password(command)?;
+        }
+        Command::Personality { command } => {
+            run_personality(&paths, command)?;
         }
         command => {
             let config = Config::load(&paths.config_file())?;
@@ -286,7 +353,7 @@ async fn run_command(
             run_setup(paths, provider, base_url)?;
             return Ok(());
         }
-        Command::Autonomy { .. } | Command::SudoPassword { .. } => {
+        Command::Autonomy { .. } | Command::SudoPassword { .. } | Command::Personality { .. } => {
             // Handled locally before the daemon runtime starts.
             return Ok(());
         }
@@ -294,6 +361,21 @@ async fn run_command(
             let mut client = connect(paths, config).await?;
             client.ping().await?;
             println!("pong");
+        }
+        Command::Ask { message } => {
+            let mut client = connect(paths, config).await?;
+            let result = client.ask(&message).await?;
+            println!("{}", result.answer);
+            println!(
+                "stored: facts={} corrections={}",
+                result.facts_stored, result.corrections_stored
+            );
+        }
+        Command::Memory { command } => {
+            let request = memory_request(command);
+            let mut client = connect(paths, config).await?;
+            let result = client.memory(request).await?;
+            print_memory_result(result);
         }
         Command::Status
         | Command::Daemon {
@@ -310,6 +392,66 @@ async fn run_command(
             client.shutdown().await?;
             println!("shutdown requested");
         }
+    }
+    Ok(())
+}
+
+fn memory_request(command: MemoryCommand) -> MemoryRequest {
+    match command {
+        MemoryCommand::List => MemoryRequest::List,
+        MemoryCommand::EditFact { id, key, value } => MemoryRequest::EditFact { id, key, value },
+        MemoryCommand::DeleteFact { id } => MemoryRequest::DeleteFact { id },
+        MemoryCommand::EditCorrection { id, correction } => {
+            MemoryRequest::EditCorrection { id, correction }
+        }
+        MemoryCommand::DeleteCorrection { id } => MemoryRequest::DeleteCorrection { id },
+        MemoryCommand::Import { path } => MemoryRequest::Import {
+            path: path.to_string_lossy().into_owned(),
+        },
+    }
+}
+
+fn print_memory_result(result: MemoryResult) {
+    match result {
+        MemoryResult::List { facts, corrections } => {
+            println!("facts: {}", facts.len());
+            for fact in facts {
+                println!("fact #{} [{}]: {}", fact.id, fact.key, fact.value);
+            }
+            println!("corrections: {}", corrections.len());
+            for correction in corrections {
+                println!("correction #{}: {}", correction.id, correction.correction);
+            }
+        }
+        MemoryResult::FactUpdated(fact) => {
+            println!("fact #{} [{}]: {}", fact.id, fact.key, fact.value);
+        }
+        MemoryResult::FactDeleted { id } => println!("fact #{id} deleted"),
+        MemoryResult::CorrectionUpdated(correction) => {
+            println!("correction #{}: {}", correction.id, correction.correction);
+        }
+        MemoryResult::CorrectionDeleted { id } => println!("correction #{id} deleted"),
+        MemoryResult::Imported {
+            messages,
+            facts,
+            corrections,
+            skipped,
+        } => println!(
+            "imported messages={messages} facts={facts} corrections={corrections} skipped={skipped}"
+        ),
+    }
+}
+
+fn run_personality(
+    paths: &AtlasPaths,
+    command: PersonalityCommand,
+) -> Result<(), Box<dyn std::error::Error>> {
+    paths.ensure_private_dirs()?;
+    let path = paths.personality_file();
+    let personality = load_or_create_personality(&path)?;
+    match command {
+        PersonalityCommand::Path => println!("{}", path.display()),
+        PersonalityCommand::Show => println!("{personality}"),
     }
     Ok(())
 }

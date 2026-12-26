@@ -51,6 +51,10 @@ fn resolves_defaults_under_home_and_runtime() {
         paths.model_catalog_file(),
         paths.cache_dir.join("models.dev.json")
     );
+    assert_eq!(
+        paths.personality_file(),
+        paths.config_dir.join("personality.md")
+    );
     assert_eq!(paths.socket_file(), paths.runtime_dir.join("daemon.sock"));
 }
 

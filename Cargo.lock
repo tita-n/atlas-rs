@@ -100,6 +100,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "atlas-llm",
+ "atlas-memory",
  "atlas-tools",
  "serde_json",
  "tempfile",
@@ -134,6 +135,7 @@ dependencies = [
  "clap",
  "futures-util",
  "rpassword",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -163,7 +165,10 @@ dependencies = [
 name = "atlas-daemon"
 version = "0.1.0"
 dependencies = [
+ "atlas-agent",
  "atlas-core",
+ "atlas-keep",
+ "atlas-llm",
  "atlas-memory",
  "futures-util",
  "nix",
@@ -232,11 +237,14 @@ dependencies = [
 name = "atlas-memory"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "atlas-core",
+ "atlas-llm",
  "rusqlite",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

@@ -85,6 +85,39 @@ fn missing_tpm_credential_fails_over_to_passphrase_recovery() {
 }
 
 #[test]
+fn systemd_acl_masked_credential_layout_is_accepted() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path().join("vault");
+    let (now, _context) = setup_vault(&root);
+    let credentials = temp.path().join("credentials");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&credentials)
+        .expect("credential directory");
+    let credential = credentials.join(MASTER_KEY_CREDENTIAL_NAME);
+    fs::write(&credential, MASTER).expect("write credential");
+    fs::set_permissions(&credential, fs::Permissions::from_mode(0o440))
+        .expect("systemd credential mode");
+    // systemd 262 with User= presents root-owned 0550 dir / 0440 file to the
+    // service's stat() because the unit user's ACL entry sets the mask bits.
+    fs::set_permissions(&credentials, fs::Permissions::from_mode(0o550))
+        .expect("systemd directory mode");
+    let prompt = StaticPrompt::new(PASSPHRASE);
+    let opened =
+        open_vault_with_failover(&root, OWNER, Some(credentials.as_os_str()), &prompt, now)
+            .expect("systemd ACL layout opens without prompting");
+    assert_eq!(opened.source, UnlockSource::SystemdCredential);
+    assert_eq!(prompt.calls.get(), 0);
+
+    fs::set_permissions(&credentials, fs::Permissions::from_mode(0o551)).expect("other-exec mode");
+    assert!(matches!(
+        open_vault_with_failover(&root, OWNER, Some(credentials.as_os_str()), &prompt, now),
+        Err(VaultAccessError::KeyLoad(_))
+    ));
+    assert_eq!(prompt.calls.get(), 0);
+}
+
+#[test]
 fn systemd_credential_opens_without_prompting_and_wrong_key_falls_back() {
     let temp = TempDir::new().expect("temp");
     let root = temp.path().join("vault");

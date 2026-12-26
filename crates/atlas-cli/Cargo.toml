@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 atlas-core = { path = "../atlas-core" }
 atlas-guard = { path = "../atlas-guard" }
+atlas-memory = { path = "../atlas-memory" }
 clap.workspace = true
 futures-util.workspace = true
 rpassword.workspace = true
@@ -26,5 +27,5 @@ tokio-util.workspace = true
 
 [dev-dependencies]
 atlas-daemon = { path = "../atlas-daemon" }
-atlas-memory = { path = "../atlas-memory" }
+rusqlite.workspace = true
 tempfile.workspace = true

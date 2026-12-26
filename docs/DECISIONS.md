@@ -1177,3 +1177,117 @@ binding and the owner display; the owner issues a fresh six-digit code;
 Verification: `cargo test -p atlas-keep --test payments` 7 passed; full
 workspace `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
 `cargo test` -> `passed=278 failed=0`.
+
+### KEEP-07 adversarial marker proof and browser cache
+
+The KEEP-07 test uses unique per-run markers and sweeps every persisted file,
+temp directory, model-facing string and shell/proc output. The first run inside
+the throwaway container caught Chrome writing the echoed login marker into
+`Default/Cache/Cache_Data` from its on-disk HTTP cache. Fixed at the source:
+
+- Chrome pages now live in a fresh off-the-record CDP browser context created
+  with `Target.createBrowserContext { disposeOnDetach: true }` and a target
+  created in that context; `--incognito` is also passed.
+- The closed CDP allowlist now includes `Network.enable`,
+  `Network.setCacheDisabled` and `Network.clearBrowserCache` (still no cookie,
+  storage, screenshot, fetch interception, or input-synthesis methods), and
+  the client disables and clears the cache at launch.
+- Pre-existing CDP sessions no longer reuse a default-profile page target.
+  Browser profiles remain UID-owned 0700 directories removed on drop.
+- The test scans all long markers in every file and output; the four-digit CVV
+  is checked as a standalone numeric token only in UTF-8 text so random
+  binary ciphertext/cache digits cannot masquerade as the secret.
+
+`scripts/run-keep07-proof.sh` builds the binaries and runs the adversarial test
+inside a disposable bubblewrap container with `/` read-only, a private writable
+scratch bind at `/tmp`, a cleared environment, and no host `tmp`/home access;
+after the test it sweeps the container's writable paths for every printed
+marker. Evidence is recorded in `docs/PROGRESS.md` (throwaway container, not a
+full VM).
+
+
+## D057 — KEEP-02 live TPM install and systemd ACL credential layout
+
+Live root provisioning was executed by the owner on the host with
+`sudo scripts/install-keep-system.sh titan`. systemd decrypted the TPM2-sealed
+credential and started `atlas-keepd` as the dedicated `atlas-keep` user with
+`--owner titan --allowed-agent-uid 1000 --initialize`; the service stayed
+`active (running)`, the socket `/run/atlas-keep/agent.sock` existed as
+`atlas-keep:atlas-keep`, and a peer-authenticated `{"operation":"status"}`
+request returned `ok:true` with `key_id:master-v1`, `locked:false`, and protocol
+version 1.
+
+The first live attempt failed with `systemd credential directory is not a
+private real directory`. systemd 262 creates the service credential directory
+root-owned mode `0550` and the credential file root-owned mode `0440`, using an
+ACL entry (visible in the group mask bits) to grant the unit user access;
+`MasterKey::load_systemd_credential` had required `mode & 0o077 == 0` and
+rejected that layout. The check now rejects group-write and all other-user bits
+for the directory (`mode & 0o027 != 0`) while still requiring root or unit-UID
+ownership and a real directory, and continues to reject group-write files. The
+regression test `systemd_acl_masked_credential_layout_is_accepted` accepts a
+`0550` directory with a `0440` file and rejects `0551`. This keeps fail-closed
+behavior for world-accessible or group-writable paths without breaking
+systemd's documented credential delivery.
+
+After the fix and release rebuild the install succeeded. Full workspace checks
+passed after the fix: `cargo fmt --check`, `cargo clippy --all-targets -- -D
+warnings`, `cargo test` -> `passed=280 failed=0`. The owner then ran the undo
+block supplied with the install instructions; the unit, binary, config, state,
+and runtime dirs were removed, so the live service is intentionally not left
+running.
+
+## D058 — Phase 5 memory and personality
+
+- Conversation: one continuous `messages` table with no session partition or
+  session id; restart ordering is preserved by persistent row ids.
+- Facts are conservative: a candidate stores only when its quote is normalized
+  whitespace/case-insensitively present in the source user message and contains
+  at least one word with four or more alphanumeric characters. This makes
+  `"Say OK."`/`"OK"` and model-invented facts fail closed while allowing normal
+  self-statements. Duplicate key/value facts are not reinserted.
+- Corrections store the assistant original, the owner correction, a user-text
+  quote, derived trigger terms, and source message id (migration 0003).
+  `prepare_turn_prompt` injects personality, relevant facts, and corrections
+  relevant to the current user message. Restart does not bypass injection.
+- Legacy import is read-only on the old Atlas SQLite file and only imports
+  facts/corrections backed by a quote in an old user message; unbacked rows are
+  skipped and reimport is idempotent for messages and duplicate values.
+- Personality lives in the editable owner-only 0600 text file
+  `config/atlas/personality.md`, created with a default on first use and never
+  overwritten after owner edits. Tone detection is intentionally small and
+  conservative: explicit rushed phrasing adds guidance for very short replies
+  (one or two short sentences); normal wording does not.
+- Agent wiring: `Agent::run_with_system_prompt` places an assembled system
+  prompt before the user message while keeping `run_with_context`'s existing
+  caller-instruction preservation. The daemon does not yet assemble live turns
+  from the database; Phase 5 proof verifies the memory API and the agent request
+  path separately together.
+
+Verification: full workspace `cargo fmt --check`, `cargo clippy --all-targets
+-- -D warnings`, and `cargo test` -> `passed=291 failed=0`. Phase 5 tests live in
+`crates/atlas-memory/tests/memory_phase5.rs`,
+`crates/atlas-agent/tests/memory_prompt.rs`, and
+`crates/atlas-cli/tests/memory.rs`.
+
+## D059 — Live daemon uses memory, agent, tools, and Keep filtering
+
+- The daemon is the only SQLite owner. `atlas ask` and `atlas memory ...`
+  use versioned protocol `Ask`/`Memory` requests; the CLI no longer opens the
+  database directly while the daemon runs.
+- A live turn builds the memory system prompt (personality + relevant facts +
+  relevant corrections), appends the continuous stored history, filters the
+  incoming message and outgoing answer through KEEP-05, runs the `atlas-agent`
+  tool loop through the configured provider with retries, then extracts
+  quote-validated facts and standing corrections and stores them under a fresh
+  DB lock. Database guards are never held across awaits; extraction uses
+  DB-free `extract_candidates` methods first.
+- The daemon chooses a usable tool workspace from its launch directory. Because
+  a systemd user service may start in the home directory (or `/`), which the
+  sandbox intentionally rejects, it falls back to a private mode-0700 directory
+  under the Atlas data root instead of failing every live turn.
+- Earlier-phase modules that are tested but not yet consulted by the runtime
+  execution path were unticked in `docs/PLAN.md` and listed in
+  `docs/PROGRESS.md`; they are not claimed as wired. KEEP-07 now prints one
+  `keep07-attack` line per attack with outcome and marker-search count
+  (16 attack lines, zero marker hits), plus the aggregate surface/file sweep.

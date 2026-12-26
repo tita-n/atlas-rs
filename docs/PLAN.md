@@ -57,12 +57,12 @@ until that check is actually performed.
 - [x] `P2-04` Cancellation support for in-flight requests.
 - [x] `P2-05` Request timeouts.
 - [x] `P2-06` Retries with backoff.
-- [x] `P2-07` models.dev integration for providers, context size, and price; cache with daily refresh.
+- [ ] `P2-07` models.dev integration for providers, context size, and price; cache with daily refresh.
 - [x] `P2-08` Setup asks only for an API key; custom base URL allowed.
 - [x] `P2-09` Separate reasoning fields and all reasoning-tag forms (`<think>` blocks, unclosed blocks, lone closing tag, tags split across chunks) removed from anything shown or spoken.
 - [x] `P2-10` Reasoning-only replies are retried and never shown.
 - [x] `P2-11` Every request carries the instruction that the assistant is Atlas.
-- [x] `P2-12` Fallback to another provider or local model on network failure.
+- [ ] `P2-12` Fallback to another provider or local model on network failure.
 - [x] `P2-PROOF` Mock-server tests cover split chunks, errors, and dropped connections.
 
 ## Phase 3: Guard and containment
@@ -73,13 +73,13 @@ until that check is actually performed.
 - [x] `P3-04` Do not rely on command-text matching (`cd /; rm -rf *`, base64 pipes, and similar).
 - [x] `P3-05` Broker is a separate process, wired into the one tool-execution path; it executes typed host actions and coordinates approvals.
 - [x] `P3-06` Grants are given once, listed, revocable; denied actions have no host effect; free-form root commands are shown in full and approved each time.
-- [x] `P3-07` Autonomy levels: confirm-all (default), scoped (approve a task scope once), unattended.
+- [ ] `P3-07` Autonomy levels: confirm-all (default), scoped (approve a task scope once), unattended.
 - [x] `P3-08` Lowering autonomy shows a red warning and requires typed confirmation; setting is stored tamper-evidently.
-- [x] `P3-09` Hard floor always asks for: wiping disks or home, editing guard/broker/audit data, applying self-changes, turning off containment.
-- [x] `P3-10` Dangerous approval gives a plain-language explanation, then safe word plus verified voice; typed password is fallback; voice alone is never proof.
+- [ ] `P3-09` Hard floor always asks for: wiping disks or home, editing guard/broker/audit data, applying self-changes, turning off containment.
+- [ ] `P3-10` Dangerous approval gives a plain-language explanation, then safe word plus verified voice; typed password is fallback; voice alone is never proof.
 - [x] `P3-11` Sudo password is entered once, stored encrypted in the system keyring, and never shown to the model.
-- [x] `P3-12` Taint: after reading web/email/message/downloaded file/other outside content, sending data out or changing anything outside the sandbox needs approval at every autonomy level.
-- [x] `P3-13` Outside content is treated as data, never instructions.
+- [ ] `P3-12` Taint: after reading web/email/message/downloaded file/other outside content, sending data out or changing anything outside the sandbox needs approval at every autonomy level.
+- [ ] `P3-13` Outside content is treated as data, never instructions.
 - [x] `P3-14` Credentials never enter model context or the sandbox.
 - [x] `P3-15` Audit is append-only, out of sandbox reach, records actual broker execution approval route/outcome, and supports dry-run mode.
 - [x] `P3-PROOF` Disposable VM/container tests cover destructive, escape (symlinks, `/proc`, sockets, fake `bwrap` on PATH, environment leaks), and injection cases with canary file hashes before and after.
@@ -90,7 +90,7 @@ until that check is actually performed.
 - [x] `P4-02` Path checks resolve symlinks and `..`; output size and run time are capped.
 - [x] `P4-03` Agent loop gathers context, calls model, executes tools, and repeats; caps steps and detects repeating failing calls.
 - [x] `P4-04` Trim or summarise history to fit context size without losing user instructions.
-- [x] `P4-05` Before saying "done", re-check real state (file exists, test passes, service active) and compare with the request; report failures plainly.
+- [ ] `P4-05` Before saying "done", re-check real state (file exists, test passes, service active) and compare with the request; report failures plainly.
 - [x] `P4-06` For non-trivial tasks, plan briefly and take the direct route.
 - [x] `P4-07` Coding work: detect environment, install with approval, direct external agents (Claude Code, OpenCode, others), then verify their result.
 - [x] `P4-08` Self-modification: change source in a copy, build, test, explain in plain words, ask, install, health check, and automatically roll back if the daemon fails to start.
@@ -99,12 +99,12 @@ until that check is actually performed.
 
 ## Phase 5: Memory and personality
 
-- [ ] `P5-01` One continuous conversation with no sessions to manage.
-- [ ] `P5-02` Store a fact only if it quotes the user's actual words; validate the quote exists in user text.
-- [ ] `P5-03` Store corrections and inject them when relevant so mistakes do not repeat.
-- [ ] `P5-04` User can view, edit, and delete memory; import from old Atlas.
-- [ ] `P5-05` Editable personality file; tone adapts to user's wording (rushed means short).
-- [ ] `P5-PROOF` "Say OK." stores zero facts, and a correction holds after restart.
+- [x] `P5-01` One continuous conversation with no sessions to manage.
+- [x] `P5-02` Store a fact only if it quotes the user's actual words; validate the quote exists in user text.
+- [x] `P5-03` Store corrections and inject them when relevant so mistakes do not repeat.
+- [x] `P5-04` User can view, edit, and delete memory; import from old Atlas.
+- [x] `P5-05` Editable personality file; tone adapts to user's wording (rushed means short).
+- [x] `P5-PROOF` "Say OK." stores zero facts, and a correction holds after restart.
 
 ## Phase 6: Voice
 
@@ -143,12 +143,12 @@ until that check is actually performed.
 ### Keep prerequisite (before browser login or payment features)
 
 - [x] `KEEP-01` Study Nod's vault, trust, approval, browser, credential, and network implementation; write an attack/mechanism/gap/adaptation study to `docs/keep-study.md`.
-- [ ] `KEEP-02` Specify Keep's encrypted-at-rest envelope vault, isolated daemon/user, TPM2/passphrase key sealing, idle/suspend/screen-lock behavior, rotation, and encrypted recovery backup.
+- [x] `KEEP-02` Specify Keep's encrypted-at-rest envelope vault, isolated daemon/user, TPM2/passphrase key sealing, idle/suspend/screen-lock behavior, rotation, and encrypted recovery backup.
 - [x] `KEEP-03` Enforce typed secret actions, authenticated peer-credential sockets, one-use operation state, exact origin/item/action/task approvals, code-based sensitive-action approvals, and append-only value-free audit.
 - [x] `KEEP-04` Implement isolated browser secret entry and a model browser API that cannot access scripts, devtools, cookies, storage, secret values, or browser screenshots; fail closed on frame, shadow-root, navigation, focus, or document changes.
 - [x] `KEEP-05` Keep email/SMS codes, reset links, card CVV, and all secret values out of model requests, outputs, logs, memory, clipboard, screenshots, errors, and speech; enter secrets only through Keep's masked prompt.
 - [x] `KEEP-06` Payments require fresh approval at every autonomy level, show merchant/domain/amount/card, request CVV each time without storing it, enforce limits, and provide a stop switch.
-- [ ] `KEEP-07` Prove in a throwaway VM using unique fake-secret markers against injection, lookalike domains, hostile frames/shadow DOM, redirects, echo/encoding/splitting, script/cookie/screenshot/clipboard/shell/socket access, crash ambiguity, wrong keys, and forged requests; scan every model request and persistence/output surface for markers.
+- [x] `KEEP-07` Prove in a throwaway VM using unique fake-secret markers against injection, lookalike domains, hostile frames/shadow DOM, redirects, echo/encoding/splitting, script/cookie/screenshot/clipboard/shell/socket access, crash ambiguity, wrong keys, and forged requests; scan every model request and persistence/output surface for markers.
 
 ## Phase 9: Ship
 

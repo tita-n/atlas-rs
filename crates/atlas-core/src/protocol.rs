@@ -11,6 +11,8 @@ pub enum Method {
     Ping,
     Status,
     Shutdown,
+    Ask,
+    Memory,
 }
 
 impl Method {
@@ -19,6 +21,8 @@ impl Method {
             Self::Ping => "ping",
             Self::Status => "status",
             Self::Shutdown => "shutdown",
+            Self::Ask => "ask",
+            Self::Memory => "memory",
         }
     }
 
@@ -27,9 +31,29 @@ impl Method {
             "ping" => Some(Self::Ping),
             "status" => Some(Self::Status),
             "shutdown" => Some(Self::Shutdown),
+            "ask" => Some(Self::Ask),
+            "memory" => Some(Self::Memory),
             _ => None,
         }
     }
+}
+
+/// Daemon-owned memory management operations. The CLI must not write the
+/// database directly while the daemon owns it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "operation",
+    content = "data",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum MemoryRequest {
+    List,
+    EditFact { id: i64, key: String, value: String },
+    DeleteFact { id: i64 },
+    EditCorrection { id: i64, correction: String },
+    DeleteCorrection { id: i64 },
+    Import { path: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +62,10 @@ pub struct Request {
     pub version: u32,
     pub id: u64,
     pub method: Method,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryRequest>,
 }
 
 impl Request {
@@ -46,6 +74,28 @@ impl Request {
             version: PROTOCOL_VERSION,
             id,
             method,
+            message: None,
+            memory: None,
+        }
+    }
+
+    pub fn ask(id: u64, message: impl Into<String>) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            id,
+            method: Method::Ask,
+            message: Some(message.into()),
+            memory: None,
+        }
+    }
+
+    pub fn memory(id: u64, memory: MemoryRequest) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            id,
+            method: Method::Memory,
+            message: None,
+            memory: Some(memory),
         }
     }
 
@@ -56,6 +106,10 @@ impl Request {
             version: u32,
             id: u64,
             method: String,
+            #[serde(default)]
+            message: Option<String>,
+            #[serde(default)]
+            memory: Option<MemoryRequest>,
         }
 
         let raw: RawRequest = serde_json::from_str(input)?;
@@ -73,6 +127,8 @@ impl Request {
             version: raw.version,
             id: raw.id,
             method,
+            message: raw.message,
+            memory: raw.memory,
         })
     }
 }
@@ -129,11 +185,64 @@ pub struct StatusInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerResult {
+    pub answer: String,
+    pub facts_stored: usize,
+    pub corrections_stored: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryFact {
+    pub id: i64,
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryCorrection {
+    pub id: i64,
+    pub correction: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    content = "data",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum MemoryResult {
+    List {
+        facts: Vec<MemoryFact>,
+        corrections: Vec<MemoryCorrection>,
+    },
+    FactUpdated(MemoryFact),
+    FactDeleted {
+        id: i64,
+    },
+    CorrectionUpdated(MemoryCorrection),
+    CorrectionDeleted {
+        id: i64,
+    },
+    Imported {
+        messages: usize,
+        facts: usize,
+        corrections: usize,
+        skipped: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ResponseResult {
     Pong,
     Status(StatusInfo),
     Shutdown,
+    Answer(AnswerResult),
+    Memory(MemoryResult),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -5,7 +5,15 @@ use std::path::Path;
 use atlas_core::paths::{ensure_private_file, PathError};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
-pub const SCHEMA_VERSION: u32 = 2;
+mod memory;
+pub use memory::{
+    build_memory_system_prompt, derive_trigger_terms, detect_tone, fact_quote_supported_by,
+    load_or_create_personality, parse_correction_extraction, parse_fact_extraction,
+    save_personality, Correction, CorrectionCandidate, CorrectionExtractor, Fact, FactCandidate,
+    FactExtractor, ImportReport, MessageRole, StoredMessage, Tone, DEFAULT_PERSONALITY,
+};
+
+pub const SCHEMA_VERSION: u32 = 3;
 
 pub const REQUIRED_TABLES: [&str; 10] = [
     "messages",
@@ -33,6 +41,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 2,
         sql: include_str!("../migrations/0002_broker_consumption.sql"),
+    },
+    Migration {
+        version: 3,
+        sql: include_str!("../migrations/0003_memory_personality.sql"),
     },
 ];
 
@@ -415,6 +427,28 @@ pub enum MemoryError {
     MissingApproval { id: i64 },
     #[error("audit event fields must be non-empty and contain no control characters")]
     InvalidAuditEvent,
+    #[error("invalid message: {reason}")]
+    InvalidMessage { reason: &'static str },
+    #[error("message row {id} disappeared after insert")]
+    MissingMessage { id: i64 },
+    #[error("invalid fact: {reason}")]
+    InvalidFact { reason: &'static str },
+    #[error("fact quote source message {id} does not exist")]
+    QuoteSourceMissing { id: i64 },
+    #[error("fact quote source message {id} is not a user message")]
+    QuoteSourceNotUser { id: i64 },
+    #[error("quote does not occur in the user's message")]
+    QuoteNotInUserText,
+    #[error("invalid correction: {reason}")]
+    InvalidCorrection { reason: &'static str },
+    #[error("memory extraction request failed: {0}")]
+    Extraction(String),
+    #[error("old Atlas import failed: {0}")]
+    Import(String),
+    #[error("invalid personality: {reason}")]
+    InvalidPersonality { reason: &'static str },
+    #[error("personality I/O failed: {0}")]
+    PersonalityIo(#[from] std::io::Error),
 }
 
 #[cfg(test)]

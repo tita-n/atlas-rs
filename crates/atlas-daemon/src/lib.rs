@@ -7,14 +7,24 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use atlas_core::config::{Config, ConfigError};
+use atlas_agent::{Agent, AgentConfig};
+use atlas_core::config::{Config, ConfigError, ProviderConfig, ProviderKind};
 use atlas_core::paths::{AtlasPaths, PathError};
 use atlas_core::protocol::{
-    ErrorCode, Method, Request, RequestParseError, Response, ResponseResult, StatusInfo,
+    AnswerResult, ErrorCode, MemoryCorrection, MemoryFact, MemoryRequest, MemoryResult, Method,
+    Request, RequestParseError, Response, ResponseResult, StatusInfo,
 };
 use atlas_core::state::{AssistantState, AssistantStateMachine, InvalidTransition};
 use atlas_core::PROTOCOL_VERSION;
-use atlas_memory::{Database, MemoryError};
+use atlas_keep::{filter_message_for_model, sanitize_model_output, FilteredMessage, KnownSecrets};
+use atlas_llm::{
+    AnthropicProvider, Message as LlmMessage, OpenAiProvider, Provider, ProviderError, RetryPolicy,
+    RetryingProvider, Role as LlmRole,
+};
+use atlas_memory::{
+    load_or_create_personality, CorrectionExtractor, Database, FactExtractor, MemoryError,
+    MessageRole,
+};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{signal, SignalKind};
@@ -24,13 +34,21 @@ use tokio_util::codec::{Framed, LinesCodec, LinesCodecError};
 
 const CONNECTION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
-#[derive(Debug)]
 pub struct Daemon {
     listener: UnixListener,
     state: Arc<DaemonState>,
     socket_guard: SocketGuard,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
+}
+
+impl std::fmt::Debug for Daemon {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Daemon")
+            .field("socket", &self.socket_guard.path)
+            .finish()
+    }
 }
 
 impl Daemon {
@@ -41,6 +59,11 @@ impl Daemon {
 
         let database = Database::open(&paths.database_file())?;
         let schema_version = database.schema_version()?;
+        let provider = match &config.provider {
+            Some(provider) => Some(build_provider(provider)?),
+            None => None,
+        };
+        let workspace = resolve_workspace(paths);
 
         let socket_path = paths.socket_file();
         let listener = bind_listener(&socket_path)?;
@@ -57,7 +80,10 @@ impl Daemon {
             started_at_unix,
             started_instant: Instant::now(),
             assistant: Mutex::new(AssistantStateMachine::new(AssistantState::Offline)),
-            _database: Mutex::new(database),
+            paths: paths.clone(),
+            provider,
+            workspace,
+            database: tokio::sync::Mutex::new(database),
         });
         state.set_state(AssistantState::Idle)?;
 
@@ -146,7 +172,6 @@ impl Daemon {
     }
 }
 
-#[derive(Debug)]
 struct DaemonState {
     max_message_bytes: usize,
     schema_version: u32,
@@ -154,7 +179,10 @@ struct DaemonState {
     started_at_unix: u64,
     started_instant: Instant,
     assistant: Mutex<AssistantStateMachine>,
-    _database: Mutex<Database>,
+    paths: AtlasPaths,
+    provider: Option<Arc<dyn Provider>>,
+    workspace: PathBuf,
+    database: tokio::sync::Mutex<Database>,
 }
 
 impl DaemonState {
@@ -267,26 +295,133 @@ fn is_peer_allowed(peer_uid: u32, daemon_uid: u32) -> bool {
     peer_uid == daemon_uid
 }
 
-fn handle_line(line: &str, state: &DaemonState) -> (Response, bool) {
+/// Pick the directory exposed to agent tools. A resident systemd user
+/// service starts in the home directory (or `/`), which the tool sandbox
+/// intentionally refuses; fall back to a private per-user workspace there.
+fn resolve_workspace(paths: &AtlasPaths) -> PathBuf {
+    if let Ok(candidate) = std::env::current_dir() {
+        if workspace_candidate_is_usable(&candidate) {
+            return candidate;
+        }
+    }
+    let fallback = paths.data_dir.join("workspace");
+    if let Err(error) = fs::create_dir_all(&fallback) {
+        tracing::warn!(
+            %error,
+            path = %fallback.display(),
+            "could not create fallback workspace"
+        );
+    }
+    if let Err(error) = fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700)) {
+        tracing::warn!(
+            %error,
+            path = %fallback.display(),
+            "could not make fallback workspace private"
+        );
+    }
+    tracing::info!(
+        path = %fallback.display(),
+        "launch directory is not a usable workspace; using private Atlas workspace"
+    );
+    fallback
+}
+
+fn workspace_candidate_is_usable(path: &Path) -> bool {
+    let Ok(canonical) = path.canonicalize() else {
+        return false;
+    };
+    if !canonical.is_dir() || canonical == Path::new("/") {
+        return false;
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if let Ok(home) = PathBuf::from(home).canonicalize() {
+            if home.starts_with(&canonical) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn build_provider(provider: &ProviderConfig) -> Result<Arc<dyn Provider>, DaemonError> {
+    let built: Arc<dyn Provider> = match provider.kind {
+        ProviderKind::Openai => {
+            let inner = match &provider.base_url {
+                Some(url) => OpenAiProvider::new(url, &provider.api_key)?,
+                None => OpenAiProvider::with_default_url(&provider.api_key)?,
+            };
+            Arc::new(RetryingProvider::new(inner, RetryPolicy::new(3)))
+        }
+        ProviderKind::Anthropic => {
+            let inner = match &provider.base_url {
+                Some(url) => AnthropicProvider::new(url, &provider.api_key)?,
+                None => AnthropicProvider::with_default_url(&provider.api_key)?,
+            };
+            Arc::new(RetryingProvider::new(inner, RetryPolicy::new(3)))
+        }
+    };
+    Ok(built)
+}
+
+fn has_unexpected_params(request: &Request) -> bool {
+    request.message.is_some() || request.memory.is_some()
+}
+
+async fn handle_line(line: &str, state: &DaemonState) -> (Response, bool) {
     match Request::parse(line) {
         Ok(request) => {
             let id = request.id;
-            match request.method {
-                Method::Ping => (Response::ok(id, ResponseResult::Pong), false),
-                Method::Status => {
-                    let status = StatusInfo {
-                        daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
-                        protocol_version: PROTOCOL_VERSION,
-                        pid: state.pid,
-                        state: state.current_state(),
-                        schema_version: state.schema_version,
-                        started_at: state.started_at_unix,
-                        uptime_seconds: state.started_instant.elapsed().as_secs(),
-                    };
-                    (Response::ok(id, ResponseResult::Status(status)), false)
+            let shutdown = request.method == Method::Shutdown;
+            let response = match request.method {
+                Method::Ping => {
+                    if has_unexpected_params(&request) {
+                        invalid_request(id, "ping does not take parameters")
+                    } else {
+                        Response::ok(id, ResponseResult::Pong)
+                    }
                 }
-                Method::Shutdown => (Response::ok(id, ResponseResult::Shutdown), true),
-            }
+                Method::Status => {
+                    if has_unexpected_params(&request) {
+                        invalid_request(id, "status does not take parameters")
+                    } else {
+                        let status = StatusInfo {
+                            daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+                            protocol_version: PROTOCOL_VERSION,
+                            pid: state.pid,
+                            state: state.current_state(),
+                            schema_version: state.schema_version,
+                            started_at: state.started_at_unix,
+                            uptime_seconds: state.started_instant.elapsed().as_secs(),
+                        };
+                        Response::ok(id, ResponseResult::Status(status))
+                    }
+                }
+                Method::Shutdown => {
+                    if has_unexpected_params(&request) {
+                        invalid_request(id, "shutdown does not take parameters")
+                    } else {
+                        Response::ok(id, ResponseResult::Shutdown)
+                    }
+                }
+                Method::Ask => {
+                    if request.memory.is_some() {
+                        invalid_request(id, "ask does not take memory parameters")
+                    } else {
+                        handle_ask(id, request.message, state).await
+                    }
+                }
+                Method::Memory => {
+                    if request.message.is_some() {
+                        invalid_request(id, "memory does not take a message")
+                    } else {
+                        match request.memory {
+                            Some(memory) => handle_memory(id, memory, state).await,
+                            None => invalid_request(id, "memory requires memory parameters"),
+                        }
+                    }
+                }
+            };
+            (response, shutdown)
         }
         Err(error) => {
             let id = error.id().unwrap_or(0);
@@ -306,6 +441,224 @@ fn handle_line(line: &str, state: &DaemonState) -> (Response, bool) {
             };
             (Response::error(id, code, message), false)
         }
+    }
+}
+
+fn invalid_request(id: u64, message: impl Into<String>) -> Response {
+    Response::error(id, ErrorCode::InvalidRequest, message)
+}
+
+fn internal_error(id: u64, message: impl Into<String>) -> Response {
+    Response::error(id, ErrorCode::InternalError, message)
+}
+
+async fn handle_ask(id: u64, message: Option<String>, state: &DaemonState) -> Response {
+    let Some(message) = message else {
+        return invalid_request(id, "ask requires a non-empty message");
+    };
+    let message = message.trim();
+    if message.is_empty() {
+        return invalid_request(id, "ask requires a non-empty message");
+    }
+    let Some(provider) = &state.provider else {
+        return invalid_request(id, "model provider is not configured; run atlas setup");
+    };
+
+    // KEEP-05: agent message surfaces pass through Keep's non-disclosure filter
+    // before they reach the model or persistent memory.
+    let known = KnownSecrets::new();
+    let visible = match filter_message_for_model(message, &known) {
+        FilteredMessage::Visible(text) => text.to_string(),
+        FilteredMessage::Hidden(_) => {
+            return invalid_request(
+                id,
+                "message hidden from the model because it appears to contain sensitive content",
+            );
+        }
+    };
+    let personality = match load_or_create_personality(&state.paths.personality_file()) {
+        Ok(personality) => personality,
+        Err(error) => return internal_error(id, format!("personality error: {error}")),
+    };
+
+    let mut messages = Vec::new();
+    let user_id;
+    {
+        let database = state.database.lock().await;
+        let history = match database.conversation_messages(Some(40)) {
+            Ok(history) => history,
+            Err(error) => return internal_error(id, format!("memory error: {error}")),
+        };
+        let prompt = match database.prepare_turn_prompt(&personality, &visible) {
+            Ok(prompt) => prompt,
+            Err(error) => return internal_error(id, format!("memory error: {error}")),
+        };
+        let stored_user = match database.append_message(MessageRole::User, &visible, None) {
+            Ok(stored) => stored,
+            Err(error) => return internal_error(id, format!("memory error: {error}")),
+        };
+        user_id = stored_user.id;
+        messages.push(LlmMessage::text(LlmRole::System, prompt));
+        for stored in history {
+            match stored.role {
+                MessageRole::User => messages.push(LlmMessage::text(LlmRole::User, stored.content)),
+                MessageRole::Assistant => {
+                    messages.push(LlmMessage::text(LlmRole::Assistant, stored.content))
+                }
+                MessageRole::System | MessageRole::Tool => {}
+            }
+        }
+        messages.push(LlmMessage::text(LlmRole::User, visible.clone()));
+    }
+
+    let agent_config = AgentConfig::default();
+    let model = agent_config.model.clone();
+    let agent = match Agent::new(Arc::clone(provider), &state.workspace, agent_config) {
+        Ok(agent) => agent,
+        Err(error) => return internal_error(id, format!("agent error: {error}")),
+    };
+    let result = match agent.run_with_context(messages).await {
+        Ok(result) => result,
+        Err(error) => return internal_error(id, format!("turn failed: {error}")),
+    };
+    let answer = match sanitize_model_output(&result.answer, &known) {
+        Ok(answer) => answer.to_string(),
+        Err(_) => {
+            return internal_error(
+                id,
+                "model answer hidden because it appears to contain sensitive content",
+            );
+        }
+    };
+
+    let fact_candidates = match FactExtractor::new(Arc::clone(provider), model.clone())
+        .extract_candidates(&visible, &answer)
+        .await
+    {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            tracing::warn!(%error, "fact extraction failed");
+            Vec::new()
+        }
+    };
+    let correction_candidates = match CorrectionExtractor::new(Arc::clone(provider), model)
+        .extract_candidates(&visible, &answer)
+        .await
+    {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            tracing::warn!(%error, "correction extraction failed");
+            Vec::new()
+        }
+    };
+    let database = state.database.lock().await;
+    if let Err(error) = database.append_message(MessageRole::Assistant, &answer, None) {
+        return internal_error(id, format!("memory error: {error}"));
+    }
+    let facts_stored = match database.store_fact_candidates(user_id, &fact_candidates) {
+        Ok(facts) => facts.len(),
+        Err(error) => {
+            tracing::warn!(%error, "fact storage failed");
+            0
+        }
+    };
+    let corrections_stored =
+        match database.store_correction_candidates(user_id, &answer, &correction_candidates) {
+            Ok(corrections) => corrections.len(),
+            Err(error) => {
+                tracing::warn!(%error, "correction storage failed");
+                0
+            }
+        };
+
+    Response::ok(
+        id,
+        ResponseResult::Answer(AnswerResult {
+            answer,
+            facts_stored,
+            corrections_stored,
+        }),
+    )
+}
+
+async fn handle_memory(id: u64, request: MemoryRequest, state: &DaemonState) -> Response {
+    let database = state.database.lock().await;
+    let outcome: Result<MemoryResult, String> = match request {
+        MemoryRequest::List => {
+            let facts = database.list_facts().map_err(|error| error.to_string());
+            let corrections = database
+                .list_corrections()
+                .map_err(|error| error.to_string());
+            match (facts, corrections) {
+                (Ok(facts), Ok(corrections)) => Ok(MemoryResult::List {
+                    facts: facts
+                        .into_iter()
+                        .map(|fact| MemoryFact {
+                            id: fact.id,
+                            key: fact.key,
+                            value: fact.value,
+                        })
+                        .collect(),
+                    corrections: corrections
+                        .into_iter()
+                        .map(|correction| MemoryCorrection {
+                            id: correction.id,
+                            correction: correction.correction,
+                        })
+                        .collect(),
+                }),
+                (Err(error), _) | (_, Err(error)) => Err(error),
+            }
+        }
+        MemoryRequest::EditFact {
+            id: fact_id,
+            key,
+            value,
+        } => match database.update_fact(fact_id, &key, &value) {
+            Ok(Some(fact)) => Ok(MemoryResult::FactUpdated(MemoryFact {
+                id: fact.id,
+                key: fact.key,
+                value: fact.value,
+            })),
+            Ok(None) => Err(format!("fact #{fact_id} not found")),
+            Err(error) => Err(error.to_string()),
+        },
+        MemoryRequest::DeleteFact { id: fact_id } => match database.delete_fact(fact_id) {
+            Ok(true) => Ok(MemoryResult::FactDeleted { id: fact_id }),
+            Ok(false) => Err(format!("fact #{fact_id} not found")),
+            Err(error) => Err(error.to_string()),
+        },
+        MemoryRequest::EditCorrection {
+            id: correction_id,
+            correction,
+        } => match database.update_correction(correction_id, &correction) {
+            Ok(Some(updated)) => Ok(MemoryResult::CorrectionUpdated(MemoryCorrection {
+                id: updated.id,
+                correction: updated.correction,
+            })),
+            Ok(None) => Err(format!("correction #{correction_id} not found")),
+            Err(error) => Err(error.to_string()),
+        },
+        MemoryRequest::DeleteCorrection { id: correction_id } => {
+            match database.delete_correction(correction_id) {
+                Ok(true) => Ok(MemoryResult::CorrectionDeleted { id: correction_id }),
+                Ok(false) => Err(format!("correction #{correction_id} not found")),
+                Err(error) => Err(error.to_string()),
+            }
+        }
+        MemoryRequest::Import { path } => match database.import_old_atlas(Path::new(&path)) {
+            Ok(report) => Ok(MemoryResult::Imported {
+                messages: report.messages_imported,
+                facts: report.facts_imported,
+                corrections: report.corrections_imported,
+                skipped: report.skipped,
+            }),
+            Err(error) => Err(error.to_string()),
+        },
+    };
+    match outcome {
+        Ok(result) => Response::ok(id, ResponseResult::Memory(result)),
+        Err(message) => invalid_request(id, message),
     }
 }
 
@@ -337,7 +690,7 @@ async fn handle_connection(
                 match frame {
                     None => break,
                     Some(Ok(line)) => {
-                        let (response, should_shutdown) = handle_line(&line, &state);
+                        let (response, should_shutdown) = handle_line(&line, &state).await;
                         let encoded = serde_json::to_string(&response)?;
                         framed.send(encoded).await?;
                         if should_shutdown {
@@ -401,6 +754,8 @@ pub enum DaemonError {
     Path(#[from] PathError),
     #[error(transparent)]
     Memory(#[from] MemoryError),
+    #[error(transparent)]
+    Provider(#[from] ProviderError),
     #[error("daemon is already running at {0}")]
     AlreadyRunning(PathBuf),
     #[error("unsafe socket path {path}: {reason}")]
@@ -453,7 +808,15 @@ enum ConnectionError {
 
 #[cfg(test)]
 mod tests {
-    use super::is_peer_allowed;
+    use super::{is_peer_allowed, workspace_candidate_is_usable};
+
+    #[test]
+    fn rejects_root_and_home_as_tool_workspace() {
+        assert!(!workspace_candidate_is_usable(std::path::Path::new("/")));
+        if let Some(home) = std::env::var_os("HOME") {
+            assert!(!workspace_candidate_is_usable(std::path::Path::new(&home)));
+        }
+    }
 
     #[test]
     fn rejects_peer_credentials_from_other_uids() {
