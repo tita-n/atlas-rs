@@ -1046,3 +1046,39 @@ stored binding metadata and fixed outcomes, never attacker-supplied text.
 Verification: `cargo test -p atlas-keep --test typed_actions` 7 passed; full
 workspace `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
 `cargo test` -> `passed=251 failed=0`.
+
+
+## D054 — Keep-owned isolated browser and capability-limited model API
+
+Keep runs its own headless Google Chrome under its own account and controls
+it exclusively through `--remote-debugging-pipe` on inherited file
+descriptors; no DevTools TCP listener exists. The browser process starts with
+a cleared environment, a random UID-owned 0700 profile directory, and flags
+disabling extensions, sync, background networking, crash reporters, and
+autofill service traffic. The model-facing surface is `ModelBrowser`, which
+exposes only navigation, masked visible text, click inspection/click, and
+non-secret typing; it has no method for script evaluation, DevTools,
+cookies, storage, screenshots, clipboard, or secret values.
+
+Navigation accepts only http/https without credentials, with loopback/private
+destination rejection unless the test-only policy enables it, and verifies
+that the final top-level origin still matches the requested origin so
+cross-origin redirects fail closed. Page observation after a cross-origin
+failure stays unreadable.
+
+Private entry is a single Keep-owned step: approve the exact origin, verify no
+closed shadow root exists anywhere, preflight every requested selector across
+all frames and open shadow roots, require exactly one match on the approved
+origin with a compatible field kind/state, and reject ambiguity, wrong-kind,
+hidden, disabled, read-only, or inert fields. Page script execution is then
+disabled, all sensitive/secret-kind values are registered in `KnownSecrets`,
+and each character is inserted after focus/document/fingerprint verification
+with post-insert focus verification. Any failure, stop-switch cancellation, or
+success marks the page unreadable and blocks all model observations/actions;
+failed or cancelled entry additionally requires reload before another try.
+Scripts stay disabled until the next navigation/reload, preventing page
+listeners from exfiltrating typed values to cookies or web storage.
+
+Verification: `cargo test -p atlas-keep --test browser` 11 passed; full
+workspace `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+`cargo test` -> `passed=262 failed=0`.

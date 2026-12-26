@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::ToSocketAddrs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,11 +14,9 @@ use ring::rand::SecureRandom;
 use serde_json::{json, Value};
 use thiserror::Error;
 use url::Url;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
-use crate::{
-    AuditLog, AuditOutcome, AuditRecord, AuditRoute, KnownSecrets, Origin, SensitiveControl,
-};
+use crate::{KnownSecrets, Origin, SensitiveControl};
 
 const CHROME_BINARY: &str = "/usr/bin/google-chrome";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -26,6 +24,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_SELECTOR_BYTES: usize = 1024;
 const MAX_NON_SECRET_BYTES: usize = 4096;
+const MAX_PRIVATE_FIELD_BYTES: usize = 4096;
+const MAX_PAGE_TEXT_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Error)]
 pub enum BrowserError {
@@ -83,18 +83,10 @@ pub enum BrowserError {
     UnsafeProfile,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BrowserPolicy {
     /// Test fixtures bind local loopback servers. Production keeps this false.
     pub allow_loopback: bool,
-}
-
-impl Default for BrowserPolicy {
-    fn default() -> Self {
-        Self {
-            allow_loopback: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,14 +111,20 @@ impl FieldKind {
             Self::Username => matches!(input_type, "text" | "email" | "tel" | ""),
             Self::Otp => matches!(input_type, "text" | "tel" | "number" | "password"),
             Self::CardNumber | Self::CardExpiry | Self::CardHolder | Self::Cvv => {
-                matches!(input_type, "text" | "tel" | "number" | "password" | "email" | "")
+                matches!(
+                    input_type,
+                    "text" | "tel" | "number" | "password" | "email" | ""
+                )
             }
             Self::NonSecretText => matches!(input_type, "text" | "email" | "tel" | "search" | ""),
         }
     }
 
     fn is_secret_field(self) -> bool {
-        !matches!(self, Self::Username | Self::CardHolder | Self::NonSecretText)
+        !matches!(
+            self,
+            Self::Username | Self::CardHolder | Self::NonSecretText
+        )
     }
 }
 
@@ -187,7 +185,6 @@ pub struct ClickObservation {
 #[derive(Debug)]
 struct FrameInfo {
     id: String,
-    parent_id: Option<String>,
     loader_id: String,
     url: String,
     security_origin: String,
@@ -200,7 +197,10 @@ struct ProfileDir {
 impl ProfileDir {
     fn create(parent: &Path) -> Result<Self, BrowserError> {
         let metadata = fs::symlink_metadata(parent).map_err(|_| BrowserError::UnsafeProfile)?;
-        if !metadata.file_type().is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+        if !metadata.file_type().is_dir()
+            || metadata.permissions().mode() & 0o077 != 0
+            || metadata.uid() != nix::unistd::geteuid().as_raw()
+        {
             return Err(BrowserError::UnsafeProfile);
         }
         let mut random = [0_u8; 12];
@@ -240,6 +240,7 @@ struct CdpClient {
 impl CdpClient {
     fn launch(profile: &Path) -> Result<Self, BrowserError> {
         let script = "exec 3<&0 4>&1; exec \"$@\"";
+        let profile_text = profile.to_str().ok_or(BrowserError::UnsafeProfile)?;
         let mut command = Command::new("/bin/bash");
         command
             .arg("-c")
@@ -253,18 +254,30 @@ impl CdpClient {
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-background-networking",
+                "--disable-breakpad",
+                "--disable-crash-reporter",
                 "--disable-component-update",
+                "--disable-default-apps",
                 "--disable-extensions",
+                "--disable-hang-monitor",
                 "--disable-sync",
                 "--metrics-recording-only",
                 "--mute-audio",
+                "--no-service-autorun",
+                "--password-store=basic",
+                "--use-mock-keychain",
+                "--disable-features=Translate,MediaRouter,OptimizationHints,AutofillServerCommunication",
                 "--remote-debugging-pipe",
             ])
-            .arg(format!(
-                "--user-data-dir={}",
-                profile.to_str().ok_or(BrowserError::UnsafeProfile)?
-            ))
+            .arg(format!("--user-data-dir={profile_text}"))
             .arg("about:blank")
+            .env_clear()
+            .env("HOME", profile)
+            .env("XDG_CONFIG_HOME", profile)
+            .env("XDG_CACHE_HOME", profile)
+            .env("TMPDIR", profile)
+            .env("PATH", "/usr/bin:/bin")
+            .env("LANG", "C.UTF-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -361,8 +374,8 @@ impl CdpClient {
         if let Some(session_id) = session_id {
             request.insert("sessionId".to_owned(), json!(session_id));
         }
-        let mut encoded = serde_json::to_vec(&Value::Object(request))
-            .map_err(|_| BrowserError::PipeFailed)?;
+        let mut encoded =
+            serde_json::to_vec(&Value::Object(request)).map_err(|_| BrowserError::PipeFailed)?;
         encoded.push(0);
         self.stdin
             .write_all(&encoded)
@@ -392,14 +405,6 @@ impl CdpClient {
             return Ok(message.get("result").cloned().unwrap_or(Value::Null));
         }
     }
-
-    fn close(mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-    }
 }
 
 impl Drop for CdpClient {
@@ -424,11 +429,50 @@ pub struct ChromeBrowser {
     page_unreadable: bool,
     scripts_disabled: bool,
     model_touched: bool,
+    reload_required: bool,
     known: KnownSecrets,
     frame_contexts: BTreeMap<String, u32>,
 }
 
+/// Capability-limited model-facing browser API. It exposes only navigation,
+/// masked visible text, click inspection/execution and non-secret typing.
+/// There is deliberately no script evaluation, DevTools, cookie, storage,
+/// screenshot, clipboard or secret-value method.
+pub struct ModelBrowser<'a> {
+    inner: &'a mut ChromeBrowser,
+}
+
+impl<'a> ModelBrowser<'a> {
+    pub fn navigate(&mut self, url: &str) -> Result<Origin, BrowserError> {
+        self.inner.navigate(url)
+    }
+
+    pub fn read_visible_text(&mut self) -> Result<Zeroizing<String>, BrowserError> {
+        self.inner.read_visible_text()
+    }
+
+    pub fn inspect_click(&mut self, selector: &str) -> Result<ClickObservation, BrowserError> {
+        self.inner.inspect_click(selector)
+    }
+
+    pub fn perform_click(
+        &mut self,
+        selector: &str,
+        expected: Option<SensitiveControl>,
+    ) -> Result<Option<Origin>, BrowserError> {
+        self.inner.perform_click(selector, expected)
+    }
+
+    pub fn type_non_secret(&mut self, selector: &str, text: &str) -> Result<(), BrowserError> {
+        self.inner.type_non_secret(selector, text)
+    }
+}
+
 impl ChromeBrowser {
+    pub fn model_api(&mut self) -> ModelBrowser<'_> {
+        ModelBrowser { inner: self }
+    }
+
     pub fn launch(profile_parent: &Path, policy: BrowserPolicy) -> Result<Self, BrowserError> {
         let profile = ProfileDir::create(profile_parent)?;
         let cdp = CdpClient::launch(&profile.path)?;
@@ -441,6 +485,7 @@ impl ChromeBrowser {
             page_unreadable: false,
             scripts_disabled: false,
             model_touched: false,
+            reload_required: false,
             known: KnownSecrets::new(),
             frame_contexts: BTreeMap::new(),
         })
@@ -456,19 +501,21 @@ impl ChromeBrowser {
 
     pub fn navigate(&mut self, input: &str) -> Result<Origin, BrowserError> {
         let url = validate_navigation_url(input, self.policy)?;
-        let before = self.frame_fingerprint().ok();
-        let result = self.cdp.call("Page.navigate", json!({"url": url.as_str()}))?;
-        if let Some(error) = result.get("errorText").and_then(Value::as_str) {
-            if !error.is_empty() {
-                self.page_unreadable = true;
-                return Err(BrowserError::NavigationFailed);
-            }
+        self.enable_scripts_for_navigation()?;
+        self.frame_contexts.clear();
+        let result = self
+            .cdp
+            .call("Page.navigate", json!({"url": url.as_str()}))?;
+        if result
+            .get("errorText")
+            .and_then(Value::as_str)
+            .is_some_and(|error| !error.is_empty())
+        {
+            self.page_unreadable = true;
+            return Err(BrowserError::NavigationFailed);
         }
-        let _ = before;
         let frames = self.wait_for_load()?;
-        let top = frames
-            .first()
-            .ok_or(BrowserError::PageUnavailable)?;
+        let top = frames.first().ok_or(BrowserError::PageUnavailable)?;
         let origin = Origin::parse(&top.security_origin)
             .or_else(|_| Origin::parse(&top.url))
             .map_err(|_| BrowserError::NavigationFailed)?;
@@ -493,7 +540,11 @@ impl ChromeBrowser {
             current.as_str().to_owned()
         };
         let url = validate_navigation_url(&target_url, self.policy)?;
-        let result = self.cdp.call("Page.navigate", json!({"url": url.as_str()}))?;
+        self.enable_scripts_for_navigation()?;
+        self.frame_contexts.clear();
+        let result = self
+            .cdp
+            .call("Page.navigate", json!({"url": url.as_str()}))?;
         if result
             .get("errorText")
             .and_then(Value::as_str)
@@ -507,6 +558,10 @@ impl ChromeBrowser {
         let origin = Origin::parse(&top.security_origin)
             .or_else(|_| Origin::parse(&top.url))
             .map_err(|_| BrowserError::NavigationFailed)?;
+        if !url_origin_matches_approved(&url, &origin) {
+            self.page_unreadable = true;
+            return Err(BrowserError::NavigationFailed);
+        }
         self.reset_document_state(origin.clone())?;
         Ok(origin)
     }
@@ -529,15 +584,16 @@ impl ChromeBrowser {
                 Ok(context) => context,
                 Err(_) => continue,
             };
-            let value = self.eval_value(
-                context,
-                "(document.body ? document.body.innerText : '')",
-            )?;
+            let value =
+                self.eval_value(context, "(document.body ? document.body.innerText : '')")?;
             if let Some(text) = value.as_str() {
                 texts.push(text.to_owned());
             }
         }
         let joined = Zeroizing::new(texts.join("\n"));
+        if joined.len() > MAX_PAGE_TEXT_BYTES {
+            return Err(BrowserError::PageUnavailable);
+        }
         if self.known.contains(&joined) {
             return Err(BrowserError::SecretDisclosureBlocked);
         }
@@ -549,11 +605,10 @@ impl ChromeBrowser {
             .current_origin
             .clone()
             .ok_or(BrowserError::PageUnavailable)?;
-        if self.page_unreadable && !self.secret_present {
+        if self.page_unreadable || self.secret_present || self.reload_required {
             return Err(BrowserError::PageUnreadable);
         }
-        let (tag, input_type, text, name, _) =
-            self.inspect_element(selector, &current)?;
+        let (tag, input_type, text, name, _) = self.inspect_element(selector, &current)?;
         let control = SensitiveControl::classify_click(&tag, &input_type, &text, &name);
         Ok(ClickObservation {
             control,
@@ -572,45 +627,58 @@ impl ChromeBrowser {
             .current_origin
             .clone()
             .ok_or(BrowserError::PageUnavailable)?;
-        if self.page_unreadable && !self.secret_present {
+        if self.page_unreadable || self.secret_present || self.reload_required {
             return Err(BrowserError::PageUnreadable);
         }
-        let (tag, input_type, text, name, context) =
-            self.inspect_element(selector, &current)?;
+        let (tag, input_type, text, name, context) = self.inspect_element(selector, &current)?;
         let control = SensitiveControl::classify_click(&tag, &input_type, &text, &name);
         if control != expected {
             return Err(BrowserError::PageChanged);
         }
         let selector_json =
             serde_json::to_string(selector).map_err(|_| BrowserError::InvalidSelector)?;
-        let slot = "click-target";
-        self.eval_value(
+        let expected = serde_json::to_string(&(tag, input_type, text, name))
+            .map_err(|_| BrowserError::InvalidSelector)?;
+        let before_loader = self.top_loader_id()?;
+        let outcome = self.eval_value(
             context,
             &format!(
                 "(() => {{
-                    const state = globalThis.__atlasKeepState;
-                    if (!state || state.doc !== document) return 'document';
-                    const el = document.querySelector({selector_json});
-                    if (!el || !el.isConnected) return 'missing';
+                    const state = globalThis.__atlasKeepState || (globalThis.__atlasKeepState = {{ doc: document, slots: new Map() }});
+                    if (state.doc !== document) return 'document';
+                    const matches = [];
+                    const walk = (root) => {{
+                        const all = root.querySelectorAll('*');
+                        for (const el of all) {{
+                            if (el.matches({selector_json})) matches.push(el);
+                            if (el.shadowRoot) walk(el.shadowRoot);
+                        }}
+                    }};
+                    walk(document);
+                    if (matches.length === 0) return 'missing';
+                    if (matches.length !== 1) return 'ambiguous';
+                    const el = matches[0];
+                    if (!el.isConnected) return 'missing';
+                    const descriptor = [
+                        el.tagName.toLowerCase(),
+                        (el.getAttribute('type') || '').toLowerCase(),
+                        (el.innerText || el.value || ''),
+                        (el.getAttribute('name') || el.getAttribute('id') || '')
+                    ];
+                    if (JSON.stringify(descriptor) !== JSON.stringify({expected})) return 'changed';
                     state.clickTarget = el;
+                    el.click();
                     return 'ok';
                 }})()"
             ),
         )?;
-        let before_loader = self.top_loader_id()?;
-        self.eval_value(
-            context,
-            format!(
-                "(() => {{
-                    const state = globalThis.__atlasKeepState;
-                    const el = state && state.clickTarget;
-                    if (!el || !el.isConnected) return 'missing';
-                    el.click();
-                    return 'ok';
-                }})()"
-            )
-            .as_str(),
-        )?;
+        match outcome.as_str() {
+            Some("ok") => {}
+            Some("document") | Some("changed") | Some("ambiguous") => {
+                return Err(BrowserError::PageChanged)
+            }
+            _ => return Err(BrowserError::FieldNotFound),
+        }
         self.model_touched = true;
         if self.wait_for_navigation_change(&before_loader)? {
             let frames = self.wait_for_load()?;
@@ -625,7 +693,7 @@ impl ChromeBrowser {
     }
 
     pub fn type_non_secret(&mut self, selector: &str, text: &str) -> Result<(), BrowserError> {
-        if self.secret_present || self.page_unreadable {
+        if self.secret_present || self.page_unreadable || self.reload_required {
             return Err(BrowserError::PageUnreadable);
         }
         if text.len() > MAX_NON_SECRET_BYTES
@@ -652,7 +720,8 @@ impl ChromeBrowser {
             self.focus_and_verify(context, slot)?;
             let mut buffer = [0_u8; 4];
             let encoded = character.encode_utf8(&mut buffer);
-            self.cdp.call("Input.insertText", json!({"text": encoded}))?;
+            self.cdp
+                .call("Input.insertText", json!({"text": encoded}))?;
             self.verify_focus(context, slot)?;
         }
         self.model_touched = true;
@@ -677,14 +746,22 @@ impl ChromeBrowser {
                 secret_typed: false,
             });
         }
-        if self.page_unreadable && !self.secret_present {
+        if self.reload_required {
+            return Err(PrivateFillFailure {
+                error: BrowserError::ReloadRequired,
+                secret_typed: false,
+            });
+        }
+        if self.page_unreadable || self.secret_present {
             return Err(PrivateFillFailure {
                 error: BrowserError::PageUnreadable,
                 secret_typed: false,
             });
         }
         for field in fields {
-            if validate_selector(&field.selector).is_err() || field.value.len() > 4096 {
+            if validate_selector(&field.selector).is_err()
+                || field.value.len() > MAX_PRIVATE_FIELD_BYTES
+            {
                 return Err(PrivateFillFailure {
                     error: BrowserError::InvalidSelector,
                     secret_typed: false,
@@ -719,7 +796,7 @@ impl ChromeBrowser {
             }
             let mut staged = Vec::with_capacity(fields.len());
             for (index, field) in fields.iter().enumerate() {
-                let mut matched: Option<(u32, usize)> = None;
+                let mut matched_context: Option<u32> = None;
                 let mut total = 0_usize;
                 for frame in &frames {
                     let frame_origin = Origin::parse(&frame.security_origin);
@@ -729,7 +806,8 @@ impl ChromeBrowser {
                         .unwrap_or(false);
                     let context = self.context_for_frame(&frame.id)?;
                     let slot = format!("field-{index}");
-                    let observation = self.query_and_stage_field(context, &field.selector, &slot)?;
+                    let observation =
+                        self.query_and_stage_field(context, &field.selector, &slot)?;
                     if observation.count > 0 {
                         if !frame_matches {
                             return Err(BrowserError::WrongFrameOrigin);
@@ -738,13 +816,14 @@ impl ChromeBrowser {
                         if total > 1 {
                             return Err(BrowserError::AmbiguousField);
                         }
-                        matched = Some((context, index));
+                        matched_context = Some(context);
                     }
                 }
-                let Some((context, _)) = matched else {
+                let Some(context) = matched_context else {
                     return Err(BrowserError::FieldNotFound);
                 };
-                let target = self.stage_field(context, &field.selector, &format!("field-{index}"))?;
+                let target =
+                    self.stage_field(context, &field.selector, &format!("field-{index}"))?;
                 validate_field_descriptor(field.kind, &target)?;
                 staged.push((context, format!("field-{index}")));
             }
@@ -756,6 +835,7 @@ impl ChromeBrowser {
         let (staged, fingerprint) = match preflight {
             Ok(value) => value,
             Err(error) => {
+                self.fail_private_entry();
                 return Err(PrivateFillFailure {
                     error,
                     secret_typed: false,
@@ -771,6 +851,7 @@ impl ChromeBrowser {
             )
             .is_err()
         {
+            self.fail_private_entry();
             return Err(PrivateFillFailure {
                 error: BrowserError::ScriptControlFailed,
                 secret_typed: false,
@@ -780,7 +861,7 @@ impl ChromeBrowser {
         self.secret_present = true;
         self.page_unreadable = true;
         for field in fields {
-            if field.sensitive {
+            if field.sensitive || field.kind.is_secret_field() {
                 self.known.add(field.value.as_str());
             }
         }
@@ -788,73 +869,91 @@ impl ChromeBrowser {
         let mut secret_typed = false;
         for (field, (context, slot)) in fields.iter().zip(staged.iter()) {
             if stop.load(Ordering::SeqCst) {
+                self.fail_private_entry();
                 return Err(PrivateFillFailure {
                     error: BrowserError::Cancelled,
                     secret_typed,
                 });
             }
-            if self.frame_fingerprint().map_err(|error| {
-                PrivateFillFailure {
-                    error,
-                    secret_typed,
-                }
-            })? != fingerprint
-            {
-                return Err(PrivateFillFailure {
-                    error: BrowserError::DocumentChanged,
-                    secret_typed,
-                });
-            }
-            self.focus_and_verify(*context, slot).map_err(|error| {
-                PrivateFillFailure {
-                    error,
-                    secret_typed,
-                }
-            })?;
-            for character in field.value.chars() {
-                if stop.load(Ordering::SeqCst) {
-                    return Err(PrivateFillFailure {
-                        error: BrowserError::Cancelled,
-                        secret_typed,
-                    });
-                }
-                if self
-                    .frame_fingerprint()
-                    .map_err(|error| PrivateFillFailure {
-                        error,
-                        secret_typed,
-                    })?
-                    != fingerprint
-                {
+            match self.frame_fingerprint() {
+                Ok(value) if value == fingerprint => {}
+                Ok(_) => {
+                    self.fail_private_entry();
                     return Err(PrivateFillFailure {
                         error: BrowserError::DocumentChanged,
                         secret_typed,
                     });
                 }
-                self.verify_focus(*context, slot)
-                    .map_err(|error| PrivateFillFailure {
+                Err(error) => {
+                    self.fail_private_entry();
+                    return Err(PrivateFillFailure {
                         error,
                         secret_typed,
-                    })?;
+                    });
+                }
+            }
+            if let Err(error) = self.focus_and_verify(*context, slot) {
+                self.fail_private_entry();
+                return Err(PrivateFillFailure {
+                    error,
+                    secret_typed,
+                });
+            }
+            for character in field.value.chars() {
+                if stop.load(Ordering::SeqCst) {
+                    self.fail_private_entry();
+                    return Err(PrivateFillFailure {
+                        error: BrowserError::Cancelled,
+                        secret_typed,
+                    });
+                }
+                match self.frame_fingerprint() {
+                    Ok(value) if value == fingerprint => {}
+                    Ok(_) => {
+                        self.fail_private_entry();
+                        return Err(PrivateFillFailure {
+                            error: BrowserError::DocumentChanged,
+                            secret_typed,
+                        });
+                    }
+                    Err(error) => {
+                        self.fail_private_entry();
+                        return Err(PrivateFillFailure {
+                            error,
+                            secret_typed,
+                        });
+                    }
+                }
+                if let Err(error) = self.verify_focus(*context, slot) {
+                    self.fail_private_entry();
+                    return Err(PrivateFillFailure {
+                        error,
+                        secret_typed,
+                    });
+                }
                 let mut buffer = [0_u8; 4];
                 let encoded = character.encode_utf8(&mut buffer);
-                self.cdp
-                    .call("Input.insertText", json!({"text": encoded}))
-                    .map_err(|error| PrivateFillFailure {
+                if let Err(error) = self.cdp.call("Input.insertText", json!({"text": encoded})) {
+                    self.fail_private_entry();
+                    return Err(PrivateFillFailure {
                         error,
                         secret_typed,
-                    })?;
+                    });
+                }
                 if field.sensitive || field.kind.is_secret_field() {
                     secret_typed = true;
                 }
-                self.verify_focus(*context, slot)
-                    .map_err(|error| PrivateFillFailure {
+                if let Err(error) = self.verify_focus(*context, slot) {
+                    self.fail_private_entry();
+                    return Err(PrivateFillFailure {
                         error,
                         secret_typed,
-                    })?;
+                    });
+                }
             }
         }
         if stop.load(Ordering::SeqCst) {
+            self.fail_private_entry();
             return Err(PrivateFillFailure {
                 error: BrowserError::Cancelled,
                 secret_typed,
@@ -865,17 +964,32 @@ impl ChromeBrowser {
         })
     }
 
+    fn fail_private_entry(&mut self) {
+        self.scripts_disabled = true;
+        self.secret_present = true;
+        self.page_unreadable = true;
+        self.reload_required = true;
+    }
+
+    fn enable_scripts_for_navigation(&mut self) -> Result<(), BrowserError> {
+        if self.scripts_disabled {
+            self.cdp
+                .call(
+                    "Emulation.setScriptExecutionDisabled",
+                    json!({"value": false}),
+                )
+                .map_err(|_| BrowserError::ScriptControlFailed)?;
+            self.scripts_disabled = false;
+        }
+        Ok(())
+    }
+
     fn reset_document_state(&mut self, origin: Origin) -> Result<(), BrowserError> {
-        self.cdp
-            .call(
-                "Emulation.setScriptExecutionDisabled",
-                json!({"value": false}),
-            )
-            .map_err(|_| BrowserError::ScriptControlFailed)?;
-        self.scripts_disabled = false;
+        self.enable_scripts_for_navigation()?;
         self.secret_present = false;
         self.page_unreadable = false;
         self.model_touched = false;
+        self.reload_required = false;
         self.current_origin = Some(origin);
         self.frame_contexts.clear();
         Ok(())
@@ -886,11 +1000,20 @@ impl ChromeBrowser {
         loop {
             if let Ok(frames) = self.frame_tree() {
                 if let Some(top) = frames.first() {
-                    if let Ok(context) = self.context_for_frame(&top.id) {
-                        if let Ok(value) = self.eval_value(context, "document.readyState") {
-                            if value.as_str() == Some("complete") {
+                    match self.context_for_frame(&top.id) {
+                        Ok(context) => match self.eval_value(context, "document.readyState") {
+                            Ok(value) if value.as_str() == Some("complete") => {
                                 return Ok(frames);
                             }
+                            Ok(_) => {}
+                            Err(_) => {
+                                // The old document's execution context is destroyed
+                                // during navigation; create a fresh isolated world.
+                                self.frame_contexts.remove(&top.id);
+                            }
+                        },
+                        Err(_) => {
+                            self.frame_contexts.remove(&top.id);
                         }
                     }
                 }
@@ -926,9 +1049,7 @@ impl ChromeBrowser {
 
     fn frame_tree(&mut self) -> Result<Vec<FrameInfo>, BrowserError> {
         let tree = self.cdp.call("Page.getFrameTree", json!({}))?;
-        let root = tree
-            .get("frameTree")
-            .ok_or(BrowserError::PageUnavailable)?;
+        let root = tree.get("frameTree").ok_or(BrowserError::PageUnavailable)?;
         let mut frames = Vec::new();
         collect_frames(root, &mut frames)?;
         Ok(frames)
@@ -996,9 +1117,7 @@ impl ChromeBrowser {
         if result.get("exceptionDetails").is_some() {
             return Err(BrowserError::PageUnavailable);
         }
-        let remote = result
-            .get("result")
-            .ok_or(BrowserError::PageUnavailable)?;
+        let remote = result.get("result").ok_or(BrowserError::PageUnavailable)?;
         if remote.get("subtype").and_then(Value::as_str) == Some("error") {
             return Err(BrowserError::PageUnavailable);
         }
@@ -1013,8 +1132,7 @@ impl ChromeBrowser {
     ) -> Result<FieldObservation, BrowserError> {
         let selector_json =
             serde_json::to_string(selector).map_err(|_| BrowserError::InvalidSelector)?;
-        let slot_json =
-            serde_json::to_string(slot).map_err(|_| BrowserError::InvalidSelector)?;
+        let slot_json = serde_json::to_string(slot).map_err(|_| BrowserError::InvalidSelector)?;
         let script = format!(
             "(() => {{
                 const state = globalThis.__atlasKeepState || (globalThis.__atlasKeepState = {{ doc: document, slots: new Map() }});
@@ -1066,10 +1184,22 @@ impl ChromeBrowser {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned(),
-            disabled: value.get("disabled").and_then(Value::as_bool).unwrap_or(true),
-            read_only: value.get("readOnly").and_then(Value::as_bool).unwrap_or(true),
-            editable: value.get("editable").and_then(Value::as_bool).unwrap_or(false),
-            visible: value.get("visible").and_then(Value::as_bool).unwrap_or(false),
+            disabled: value
+                .get("disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            read_only: value
+                .get("readOnly")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            editable: value
+                .get("editable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            visible: value
+                .get("visible")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
     }
 
@@ -1106,13 +1236,7 @@ impl ChromeBrowser {
             .unwrap_or("");
         let name = value.get("name").and_then(Value::as_str).unwrap_or("");
         let id = value.get("id").and_then(Value::as_str).unwrap_or("");
-        let sensitive_attributes = [
-            autocomplete,
-            name,
-            id,
-        ]
-        .iter()
-        .any(|value| {
+        let sensitive_attributes = [autocomplete, name, id].iter().any(|value| {
             let value = value.to_ascii_lowercase();
             [
                 "password",
@@ -1182,10 +1306,22 @@ impl ChromeBrowser {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned(),
-            disabled: value.get("disabled").and_then(Value::as_bool).unwrap_or(true),
-            read_only: value.get("readOnly").and_then(Value::as_bool).unwrap_or(true),
-            editable: value.get("editable").and_then(Value::as_bool).unwrap_or(false),
-            visible: value.get("visible").and_then(Value::as_bool).unwrap_or(false),
+            disabled: value
+                .get("disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            read_only: value
+                .get("readOnly")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            editable: value
+                .get("editable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            visible: value
+                .get("visible")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
     }
 
@@ -1333,10 +1469,9 @@ impl ChromeBrowser {
     }
 
     fn has_closed_shadow_root(&mut self) -> Result<bool, BrowserError> {
-        let document = self.cdp.call(
-            "DOM.getDocument",
-            json!({"depth": -1, "pierce": true}),
-        )?;
+        let document = self
+            .cdp
+            .call("DOM.getDocument", json!({"depth": -1, "pierce": true}))?;
         Ok(json_contains_closed_shadow(&document))
     }
 }
@@ -1355,7 +1490,10 @@ struct FieldMetadata {
     sensitive_attributes: bool,
 }
 
-fn validate_field_descriptor(kind: FieldKind, field: &FieldObservation) -> Result<(), BrowserError> {
+fn validate_field_descriptor(
+    kind: FieldKind,
+    field: &FieldObservation,
+) -> Result<(), BrowserError> {
     if field.disabled || field.read_only || !field.visible {
         return Err(BrowserError::UnsafeField);
     }
@@ -1449,10 +1587,10 @@ fn is_public_ip(address: std::net::IpAddr) -> bool {
 }
 
 fn url_origin_matches_approved(url: &Url, origin: &Origin) -> bool {
-    let Ok(parsed) = Origin::parse(url.as_str()) else {
+    let Ok(requested) = Origin::parse(&url.origin().ascii_serialization()) else {
         return false;
     };
-    parsed.matches(origin)
+    requested.matches(origin)
 }
 
 fn collect_frames(node: &Value, output: &mut Vec<FrameInfo>) -> Result<(), BrowserError> {
@@ -1477,13 +1615,8 @@ fn collect_frames(node: &Value, output: &mut Vec<FrameInfo>) -> Result<(), Brows
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    let parent_id = frame
-        .get("parentId")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
     output.push(FrameInfo {
         id,
-        parent_id,
         loader_id,
         url,
         security_origin,
@@ -1507,39 +1640,4 @@ fn json_contains_closed_shadow(value: &Value) -> bool {
         Value::Array(values) => values.iter().any(json_contains_closed_shadow),
         _ => false,
     }
-}
-
-/// Emits only value-free lifecycle metadata for browser checks; page content
-/// and field values are never parameters to this helper.
-pub fn audit_browser_event(
-    audit: &mut AuditLog,
-    operation_id: &str,
-    action: &str,
-    task: &str,
-    item: &str,
-    origin: Option<Origin>,
-    outcome: AuditOutcome,
-) {
-    if let Ok(record) = AuditRecord::new(
-        operation_id,
-        action,
-        task,
-        item,
-        origin,
-        AuditRoute::ModelRequest,
-        outcome,
-    ) {
-        let _ = audit.append(&record);
-    }
-}
-
-impl Drop for ChromeBrowser {
-    fn drop(&mut self) {
-        let _ = &mut self.cdp;
-    }
-}
-
-#[allow(dead_code)]
-fn _zeroize_all(mut value: String) {
-    value.zeroize();
 }

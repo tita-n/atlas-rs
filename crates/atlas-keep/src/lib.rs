@@ -8,6 +8,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod access;
 mod audit;
+mod browser;
 mod daemon;
 mod harden;
 mod operation;
@@ -24,6 +25,10 @@ pub use access::{
     CREDENTIALS_DIRECTORY_ENV, RECOVERY_CONTEXT_PURPOSE, RECOVERY_CONTEXT_RECORD,
 };
 pub use audit::{AuditError, AuditLog, AuditOutcome, AuditRecord, AuditRoute};
+pub use browser::{
+    BrowserError, BrowserPolicy, ChromeBrowser, ClickObservation, FieldKind, ModelBrowser,
+    PrivateField, PrivateFillFailure, PrivateFillReceipt,
+};
 pub use daemon::{
     harden_before_start, run_daemon, DaemonConfig, DaemonError, KeepClient, KeepClientError,
     KeepDaemon, KeepRequest, KeepResponse, StatusSnapshot, DEFAULT_MASTER_KEY_ID,
