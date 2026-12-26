@@ -7,28 +7,47 @@ use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
 mod access;
+mod audit;
 mod daemon;
 mod harden;
+mod operation;
+mod origin;
 mod paths;
+mod secrets;
 mod storage;
 mod vault;
+mod workflow;
 
 pub use access::{
     open_vault_with_failover, recovery_context, systemd_credential_directory, OpenedVault,
     PromptError, SecretPrompt, TerminalPrompt, UnlockSource, VaultAccessError,
     CREDENTIALS_DIRECTORY_ENV, RECOVERY_CONTEXT_PURPOSE, RECOVERY_CONTEXT_RECORD,
 };
+pub use audit::{AuditError, AuditLog, AuditOutcome, AuditRecord, AuditRoute};
 pub use daemon::{
     harden_before_start, run_daemon, DaemonConfig, DaemonError, KeepClient, KeepClientError,
     KeepDaemon, KeepRequest, KeepResponse, StatusSnapshot, DEFAULT_MASTER_KEY_ID,
     KEEP_PROTOCOL_VERSION, MAX_REQUEST_BYTES, SOCKET_FILE_NAME,
 };
 pub use harden::{disable_core_dumps, harden_process, lock_process_memory, HardenError};
+pub use operation::{
+    approval_required, ActionBinding, AgentAutonomy, ApprovalChallenge, ApprovalRecord,
+    ApprovalStatus, ApprovalSummary, OperationError, OperationRecord, OperationState,
+    OperationStore, RecoveredOperations, SecretAction, SensitiveControl,
+};
+pub use origin::{Origin, OriginError};
 pub use paths::{KeepPaths, PathsError};
+pub use secrets::{
+    scrub_output, KnownSecrets, SecretError, SecretItem, SecretKind, SecretRef, SecretVault,
+};
 pub use storage::{StoreError, VaultStore};
 pub use vault::{
     KeyLoadError, LockPolicy, LockReason, MasterKey, RecoveryRotation, RotationReport, Vault,
     VaultEvent, VaultSessionError, DEFAULT_IDLE_LOCK_TIMEOUT, MASTER_KEY_CREDENTIAL_NAME,
+};
+pub use workflow::{
+    begin_operation, decide_approval, finish_operation, issue_approval_code, record_blocked,
+    record_recovered_uncertain, request_approval, WorkflowError,
 };
 
 const RECOVERY_PBKDF2_ITERATIONS: u32 = 600_000;

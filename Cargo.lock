@@ -198,6 +198,7 @@ dependencies = [
  "futures-util",
  "libc",
  "nix",
+ "regex",
  "ring",
  "rpassword",
  "serde",
@@ -206,6 +207,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "url",
  "zeroize",
 ]
 

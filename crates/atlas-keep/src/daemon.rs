@@ -17,9 +17,13 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::codec::{Framed, LinesCodec, LinesCodecError};
 
 use crate::{
-    harden_process, open_vault_with_failover, HardenError, KeepPaths, KeyLoadError, LockPolicy,
-    LockReason, MasterKey, PathsError, SecretPrompt, StoreError, Vault, VaultAccessError,
-    VaultEvent, VaultSessionError, VaultStore,
+    begin_operation, decide_approval, finish_operation, harden_process, issue_approval_code,
+    open_vault_with_failover, record_recovered_uncertain, request_approval, ActionBinding,
+    ApprovalChallenge, ApprovalSummary, AuditError, AuditLog, AuditOutcome, AuditRecord,
+    AuditRoute, HardenError, KeepPaths, KeyLoadError, KnownSecrets, LockPolicy, LockReason,
+    MasterKey, OperationError, OperationRecord, OperationState, OperationStore, PathsError,
+    SecretError, SecretPrompt, SecretVault, StoreError, Vault, VaultAccessError, VaultEvent,
+    VaultSessionError, VaultStore, WorkflowError,
 };
 
 pub const KEEP_PROTOCOL_VERSION: u32 = 1;
@@ -41,6 +45,12 @@ pub enum DaemonError {
     KeyLoad(#[from] KeyLoadError),
     #[error(transparent)]
     Harden(#[from] HardenError),
+    #[error(transparent)]
+    Operation(#[from] OperationError),
+    #[error(transparent)]
+    Audit(#[from] AuditError),
+    #[error(transparent)]
+    Workflow(#[from] WorkflowError),
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("vault is not initialized")]
@@ -76,10 +86,42 @@ impl DaemonConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
 pub enum KeepRequest {
     Status,
+    ListRefs,
+    OperationStatus { operation_id: String },
+}
+
+impl<'de> Deserialize<'de> for KeepRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| D::Error::custom("request must be a JSON object"))?;
+        let operation = object
+            .get("operation")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| D::Error::custom("request requires a string operation"))?;
+        match operation {
+            "status" if object.len() == 1 => Ok(Self::Status),
+            "list_refs" if object.len() == 1 => Ok(Self::ListRefs),
+            "operation_status" if object.len() == 2 => {
+                let operation_id = object
+                    .get("operation_id")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| D::Error::custom("operation_status requires operation_id"))?;
+                Ok(Self::OperationStatus {
+                    operation_id: operation_id.to_owned(),
+                })
+            }
+            _ => Err(D::Error::custom(
+                "unknown operation or unexpected request field",
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +201,9 @@ pub enum KeepClientError {
 struct DaemonState {
     vault: Vault,
     policy: LockPolicy,
+    operations: OperationStore,
+    audit: AuditLog,
+    known: KnownSecrets,
 }
 
 /// Authenticated Keep daemon state. Locking transitions happen through typed
@@ -210,9 +255,21 @@ impl KeepDaemon {
             Vault::initialize(store, &config.owner, key, DEFAULT_MASTER_KEY_ID, now)?
         };
 
+        let (operations, recovered) = OperationStore::open(config.paths.operations_dir())?;
+        let mut audit = AuditLog::open(config.paths.audit_file())?;
+        let known = KnownSecrets::new();
+        for record in &recovered.records {
+            record_recovered_uncertain(&mut audit, &known, record)?;
+        }
         Ok(Self {
             config,
-            state: Mutex::new(DaemonState { vault, policy }),
+            state: Mutex::new(DaemonState {
+                vault,
+                policy,
+                operations,
+                audit,
+                known,
+            }),
         })
     }
 
@@ -249,7 +306,182 @@ impl KeepDaemon {
     pub fn handle_request(&self, request: KeepRequest, now: Instant) -> KeepResponse {
         match request {
             KeepRequest::Status => KeepResponse::success(self.status_at(now)),
+            KeepRequest::ListRefs => self.list_refs_at(now),
+            KeepRequest::OperationStatus { operation_id } => self.operation_status(&operation_id),
         }
+    }
+
+    /// Lists value-free references only. Requires an unlocked vault and
+    /// appends a value-free audit entry for the use or the denial.
+    fn list_refs_at(&self, now: Instant) -> KeepResponse {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.vault.record_activity(now);
+        match SecretVault::new(&mut state.vault).list_refs() {
+            Ok(refs) => {
+                let record = AuditRecord::new(
+                    "list-refs",
+                    "list_refs",
+                    "model",
+                    "refs",
+                    None,
+                    AuditRoute::ModelRequest,
+                    AuditOutcome::Listed,
+                );
+                if let Ok(record) = record {
+                    let DaemonState { audit, known, .. } = &mut *state;
+                    if audit.append_checked(&record, known).is_err() {
+                        return KeepResponse::failure("audit_failed");
+                    }
+                }
+                KeepResponse::success(serde_json::json!({ "refs": refs }))
+            }
+            Err(error) => {
+                if let Ok(record) = AuditRecord::new(
+                    "list-refs",
+                    "list_refs",
+                    "model",
+                    "refs",
+                    None,
+                    AuditRoute::ModelRequest,
+                    AuditOutcome::Blocked,
+                ) {
+                    let DaemonState { audit, known, .. } = &mut *state;
+                    let _ = audit.append_checked(&record, known);
+                }
+                let code = match error {
+                    SecretError::Vault(VaultSessionError::Locked) => "locked",
+                    _ => "secret_unavailable",
+                };
+                KeepResponse::failure(code)
+            }
+        }
+    }
+
+    fn operation_status(&self, operation_id: &str) -> KeepResponse {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match state.operations.load_operation(operation_id) {
+            Ok(record) => KeepResponse::success(record),
+            Err(OperationError::NotFound) => KeepResponse::failure("not_found"),
+            Err(_) => KeepResponse::failure("operation_unavailable"),
+        }
+    }
+
+    /// Owner-side approval request. Not exposed as a model socket route.
+    pub fn request_approval(
+        &self,
+        binding: ActionBinding,
+        display: impl Into<String>,
+        now: u64,
+    ) -> Result<ApprovalSummary, WorkflowError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = &mut *state;
+        request_approval(
+            &mut state.operations,
+            &mut state.audit,
+            &state.known,
+            binding,
+            display,
+            now,
+        )
+    }
+
+    /// Owner-side fresh code issuance. The code is never logged or exposed on
+    /// the model socket.
+    pub fn issue_approval_code(
+        &self,
+        approval_id: &str,
+        now: u64,
+    ) -> Result<ApprovalChallenge, WorkflowError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = &mut *state;
+        issue_approval_code(
+            &mut state.operations,
+            &mut state.audit,
+            &state.known,
+            approval_id,
+            now,
+        )
+    }
+
+    pub fn decide_approval(
+        &self,
+        approval_id: &str,
+        binding: &ActionBinding,
+        code: &str,
+        approve: bool,
+        now: u64,
+    ) -> Result<ApprovalSummary, WorkflowError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = &mut *state;
+        decide_approval(
+            &mut state.operations,
+            &mut state.audit,
+            &state.known,
+            approval_id,
+            binding,
+            code,
+            approve,
+            now,
+        )
+    }
+
+    pub fn begin_operation(
+        &self,
+        operation_id: &str,
+        approval_id: &str,
+        binding: ActionBinding,
+        now: u64,
+    ) -> Result<OperationRecord, WorkflowError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = &mut *state;
+        begin_operation(
+            &mut state.operations,
+            &mut state.audit,
+            &state.known,
+            operation_id,
+            approval_id,
+            binding,
+            now,
+        )
+    }
+
+    pub fn finish_operation(
+        &self,
+        operation_id: &str,
+        next: OperationState,
+        now: u64,
+    ) -> Result<OperationRecord, WorkflowError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = &mut *state;
+        finish_operation(
+            &mut state.operations,
+            &mut state.audit,
+            &state.known,
+            operation_id,
+            next,
+            now,
+        )
     }
 
     fn status_at(&self, now: Instant) -> StatusSnapshot {

@@ -992,3 +992,57 @@ Verification: `cargo test -p atlas-keep` passed 33 tests; full workspace
 scripts/install-keep-system.sh` passed. Live root TPM provisioning and service
 start remain unexecuted on the host and must be proven separately before
 marking KEEP-02 complete.
+
+
+## D053 — Keep typed model API, durable one-use operations, exact approvals, and value-free audit
+
+The model-facing Keep request surface is an internally typed closed enum
+(`Status`, `ListRefs`, `OperationStatus`) with a manual deserializer that
+rejects unknown operations and unexpected fields. There is no `get_secret`,
+reveal, unlock, or generic eval route. The socket remains mode `0666` inside a
+non-writable UID-owned runtime directory and every connection is checked by
+`SO_PEERCRED` against the configured agent UID.
+
+`SecretVault` keeps encrypted per-item values plus an encrypted catalog of
+metadata-only `SecretRef`s (id, kind, label, optional origin, card last4,
+created/rotated timestamps; no username or value). `list_refs` returns only
+those references. `KnownSecrets` scans and masks plain, base64, URL-safe
+base64, hex, percent-encoded, and separator-split forms.
+
+`OperationStore` persists `operations/ops` and `operations/approvals` as
+atomic 0600 JSON files under 0700 directories using no-follow opens and
+rejects symlinks, malformed records, and unexpected entries. Reopening
+converts every `running` record to terminal `uncertain` once and reports it
+for unnamed audit so a crash can never make an operation retryable. Legal
+states are `running -> submitted | not_entered | uncertain` and
+`submitted -> uncertain`; no terminal state transitions again.
+
+Approvals bind exact `{action, task, origin, item}`. Requesting an approval
+creates a pending record; the local owner can issue a fresh six-digit code
+(rejection-sampled uniformly, stored only as SHA-256 hex, never logged or
+returned to the model). Reissuing invalidates the prior code. Decision
+requires the exact binding and current code; decisions are final. Beginning
+an operation consumes the approval before durably claiming the operation id,
+and a duplicate operation id is rejected before consumption. `Origin` parses
+only scheme/host/port and exact-matches them, with the sole equivalence of
+root and `www.` on a known public-suffix list; credentials, queries,
+fragments, non-root origin paths, lookalike hosts, subdomains, and mixed
+schemes/ports never match.
+
+`SensitiveControl::classify_click` classifies DOM facts (tag, input type,
+text, name) as pay/send/delete/change-password/email-or-2FA. Every secret
+action and every sensitive control requires fresh approval at every autonomy
+level; autonomy never lowers the floor and model caution can only add
+approval to ordinary actions.
+
+`AuditLog` appends value-free JSONL (`reference_id`, action, task, item,
+optional origin, route, outcome, timestamp) using `O_APPEND|O_NOFOLLOW` on a
+0600 fsync'd file. Audit records are checked against known secrets in plain
+and encoded forms before append; workflow operations validate metadata before
+persisting an approval or operation, so a marker-bearing request is rejected
+before secret-adjacent state is written. Denied/blocked attempts record only
+stored binding metadata and fixed outcomes, never attacker-supplied text.
+
+Verification: `cargo test -p atlas-keep --test typed_actions` 7 passed; full
+workspace `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+`cargo test` -> `passed=251 failed=0`.
