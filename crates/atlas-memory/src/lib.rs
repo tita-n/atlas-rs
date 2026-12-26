@@ -7,10 +7,10 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 mod memory;
 pub use memory::{
-    build_memory_system_prompt, derive_trigger_terms, fact_quote_supported_by,
-    parse_correction_extraction, parse_fact_extraction, Correction, CorrectionCandidate,
-    CorrectionExtractor, Fact, FactCandidate, FactExtractor, ImportReport, MessageRole,
-    StoredMessage,
+    build_memory_system_prompt, derive_trigger_terms, detect_tone, fact_quote_supported_by,
+    load_or_create_personality, parse_correction_extraction, parse_fact_extraction,
+    save_personality, Correction, CorrectionCandidate, CorrectionExtractor, Fact, FactCandidate,
+    FactExtractor, ImportReport, MessageRole, StoredMessage, Tone, DEFAULT_PERSONALITY,
 };
 
 pub const SCHEMA_VERSION: u32 = 3;
@@ -445,6 +445,10 @@ pub enum MemoryError {
     Extraction(String),
     #[error("old Atlas import failed: {0}")]
     Import(String),
+    #[error("invalid personality: {reason}")]
+    InvalidPersonality { reason: &'static str },
+    #[error("personality I/O failed: {0}")]
+    PersonalityIo(#[from] std::io::Error),
 }
 
 #[cfg(test)]

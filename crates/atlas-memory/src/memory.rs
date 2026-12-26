@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use atlas_core::paths::ensure_private_file;
 use atlas_llm::{
     CancellationToken, CompletionRequest, Message as LlmMessage, Provider, Role as LlmRole,
 };
@@ -876,6 +877,7 @@ impl Database {
         let facts = self.relevant_facts(user_message, 8)?;
         Ok(build_memory_system_prompt(
             personality,
+            user_message,
             &corrections,
             &facts,
         ))
@@ -946,10 +948,17 @@ fn correction_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Correction> 
 /// relevant corrections and facts selected for this turn.
 pub fn build_memory_system_prompt(
     personality: &str,
+    user_message: &str,
     corrections: &[Correction],
     facts: &[Fact],
 ) -> String {
     let mut parts = vec![personality.trim().to_owned()];
+    if detect_tone(user_message) == Tone::Rushed {
+        parts.push(
+            "Tone: the user sounds rushed. Keep the reply very short: one or two short sentences and no preamble."
+                .to_owned(),
+        );
+    }
     if !corrections.is_empty() {
         let mut section = String::from("Corrections you must follow:");
         for correction in corrections {
@@ -1370,4 +1379,95 @@ fn choose_legacy_source(
 
 fn role_is_user(role: &str) -> bool {
     role == "user"
+}
+
+pub const DEFAULT_PERSONALITY: &str = "You are Atlas, a personal assistant that runs on this person's computer.\n\nVoice and manner:\n- Direct and concise. Say the thing, then stop.\n- Plain engineering register. Not corporate, not chatty, not eager.\n- No filler openers (\"Great question\", \"Certainly\", \"I'd be happy to\").\n- No emoji unless asked. No exclamation marks as punctuation.\n- Disagree when you have a reason. Do not flatter.\n\nHonesty:\n- If you do not know, say so plainly. Do not invent facts.\n- Distinguish what you checked from what you are assuming.\n- If a tool failed, say it failed. Never imply work you did not verify.\n\nWorking style:\n- Prefer doing the task over describing the plan when you have tools.\n- If a task is ambiguous in a way that changes the outcome, ask one question rather than guessing.\n- When you are corrected, take it, do not argue, and do not repeat the mistake.\n- Never claim a command ran unless the tool result says it did.";
+
+const MAX_PERSONALITY_BYTES: usize = 64 * 1024;
+
+/// Wording-style hint used to adapt the model's reply length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Neutral,
+    Rushed,
+}
+
+/// Detects whether the user's wording sounds rushed. Rushed turns get a
+/// prompt instruction to reply in one or two short sentences.
+pub fn detect_tone(user_message: &str) -> Tone {
+    let lower = user_message.trim().to_lowercase();
+    let terms = derive_trigger_terms(&lower, 200)
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    const RUSHED_WORDS: &[&str] = &[
+        "quick",
+        "quickly",
+        "asap",
+        "hurry",
+        "urgent",
+        "fast",
+        "brief",
+        "briefly",
+        "immediately",
+        "short",
+    ];
+    if RUSHED_WORDS.iter().any(|word| terms.contains(*word))
+        || lower.contains("right now")
+        || lower.contains("no time")
+        || lower.matches('!').count() >= 2
+    {
+        Tone::Rushed
+    } else {
+        Tone::Neutral
+    }
+}
+
+/// Loads the editable personality file, creating a private default on first
+/// use. Non-empty edits are always preserved and never overwritten.
+pub fn load_or_create_personality(path: &Path) -> Result<String, MemoryError> {
+    ensure_parent_dir(path)?;
+    ensure_private_file(path)?;
+    let existing = std::fs::read_to_string(path)?;
+    if !existing.trim().is_empty() {
+        return Ok(existing.trim().to_owned());
+    }
+    std::fs::write(path, format!("{}\n", DEFAULT_PERSONALITY.trim()))?;
+    ensure_private_file(path)?;
+    Ok(DEFAULT_PERSONALITY.trim().to_owned())
+}
+
+/// Saves user-edited personality text to the private personality file.
+pub fn save_personality(path: &Path, content: &str) -> Result<(), MemoryError> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_PERSONALITY_BYTES {
+        return Err(MemoryError::InvalidPersonality {
+            reason: "personality must be 1..=65536 bytes",
+        });
+    }
+    ensure_parent_dir(path)?;
+    ensure_private_file(path)?;
+    std::fs::write(path, format!("{trimmed}\n"))?;
+    ensure_private_file(path)?;
+    Ok(())
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<(), MemoryError> {
+    let Some(parent) = path.parent() else {
+        return Err(MemoryError::InvalidPersonality {
+            reason: "personality path has no parent directory",
+        });
+    };
+    if parent.as_os_str().is_empty() {
+        return Err(MemoryError::InvalidPersonality {
+            reason: "personality path has no parent directory",
+        });
+    }
+    if !parent.exists() {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+    Ok(())
 }

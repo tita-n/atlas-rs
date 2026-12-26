@@ -1,8 +1,9 @@
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
 use atlas_core::paths::{AtlasPaths, XdgEnv};
-use atlas_memory::{Database, MessageRole};
+use atlas_memory::{Database, MessageRole, DEFAULT_PERSONALITY};
 use rusqlite::Connection;
 
 fn temp_paths(root: &Path) -> AtlasPaths {
@@ -167,4 +168,34 @@ fn memory_cli_lists_edits_deletes_and_imports() {
     let missing = run_atlas(root.path(), &["memory", "delete-fact", "999"]);
     assert!(!missing.status.success());
     assert!(stderr(&missing).contains("fact #999 not found"));
+}
+
+#[test]
+fn personality_cli_creates_private_default_and_shows_edits() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let paths = temp_paths(root.path());
+
+    let path_output = run_atlas(root.path(), &["personality", "path"]);
+    assert!(
+        path_output.status.success(),
+        "path stderr: {}",
+        stderr(&path_output)
+    );
+    let path = std::path::PathBuf::from(stdout(&path_output).trim());
+    assert_eq!(path, paths.personality_file());
+    let mode = std::fs::metadata(&path)
+        .expect("metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let show = run_atlas(root.path(), &["personality", "show"]);
+    assert!(show.status.success(), "show stderr: {}", stderr(&show));
+    assert_eq!(stdout(&show).trim(), DEFAULT_PERSONALITY.trim());
+
+    std::fs::write(&path, "Be a calm, direct engineer.\n").expect("edit personality");
+    let show = run_atlas(root.path(), &["personality", "show"]);
+    assert!(show.status.success(), "show stderr: {}", stderr(&show));
+    assert_eq!(stdout(&show).trim(), "Be a calm, direct engineer.");
 }

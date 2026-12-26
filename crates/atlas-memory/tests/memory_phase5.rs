@@ -1,4 +1,6 @@
 use std::collections::VecDeque;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -7,8 +9,9 @@ use atlas_llm::{
     ProviderError, ProviderStream,
 };
 use atlas_memory::{
-    derive_trigger_terms, fact_quote_supported_by, parse_correction_extraction,
-    parse_fact_extraction, CorrectionExtractor, Database, FactExtractor, MemoryError, MessageRole,
+    derive_trigger_terms, detect_tone, fact_quote_supported_by, load_or_create_personality,
+    parse_correction_extraction, parse_fact_extraction, save_personality, CorrectionExtractor,
+    Database, FactExtractor, MemoryError, MessageRole, Tone, DEFAULT_PERSONALITY,
 };
 use rusqlite::Connection;
 
@@ -434,4 +437,54 @@ fn imports_old_atlas_memory_and_supports_view_edit_delete() {
         db.import_old_atlas(&root.path().join("missing.db")),
         Err(MemoryError::Import(_))
     ));
+}
+
+#[test]
+fn personality_file_is_private_editable_and_tone_adapts_to_rushed_wording() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let personality_path = root.path().join("config/atlas/personality.md");
+    let created = load_or_create_personality(&personality_path).expect("create personality");
+    assert_eq!(created, DEFAULT_PERSONALITY.trim());
+    let mode = fs::metadata(&personality_path)
+        .expect("personality metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "personality file must be private");
+
+    // Editing the plain-text file must be respected and never overwritten.
+    fs::write(&personality_path, "Speak like a calm engineer.\n").expect("edit personality");
+    assert_eq!(
+        load_or_create_personality(&personality_path).expect("reload edited"),
+        "Speak like a calm engineer."
+    );
+    save_personality(&personality_path, "Be very direct.").expect("save personality");
+    assert_eq!(
+        load_or_create_personality(&personality_path).expect("reload saved"),
+        "Be very direct."
+    );
+    assert!(matches!(
+        save_personality(&personality_path, "   "),
+        Err(MemoryError::InvalidPersonality { .. })
+    ));
+
+    assert_eq!(detect_tone("Quick, what's the build status?"), Tone::Rushed);
+    assert_eq!(detect_tone("Right now, status?"), Tone::Rushed);
+    assert_eq!(
+        detect_tone("Please explain the memory subsystem in detail."),
+        Tone::Neutral
+    );
+
+    let db = Database::open(&root.path().join("atlas.db")).expect("database");
+    let rushed = db
+        .prepare_turn_prompt("You are Atlas.", "Quick, what's the build status?")
+        .expect("rushed prompt");
+    assert!(rushed.contains("You are Atlas."));
+    assert!(rushed.contains("very short"));
+    assert!(rushed.contains("one or two short sentences"));
+    let neutral = db
+        .prepare_turn_prompt("You are Atlas.", "Explain the memory subsystem in detail.")
+        .expect("neutral prompt");
+    assert!(neutral.contains("You are Atlas."));
+    assert!(!neutral.contains("sounds rushed"));
 }

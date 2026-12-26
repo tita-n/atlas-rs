@@ -8,7 +8,7 @@ use atlas_core::protocol::StatusInfo;
 use atlas_guard::autonomy::AutonomyLevel;
 use atlas_guard::autonomy_store::{AutonomyChange, AutonomyStore, EvidenceState};
 use atlas_guard::sudo_password::{SudoPassword, SudoPasswordStore};
-use atlas_memory::Database;
+use atlas_memory::{load_or_create_personality, Database};
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
@@ -52,11 +52,24 @@ enum Command {
         #[command(subcommand)]
         command: MemoryCommand,
     },
+    /// Show or locate the editable personality file
+    Personality {
+        #[command(subcommand)]
+        command: PersonalityCommand,
+    },
     /// Manage the Atlas daemon
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum PersonalityCommand {
+    /// Create the personality file if needed and print its path
+    Path,
+    /// Print the current personality text
+    Show,
 }
 
 #[derive(Debug, Subcommand)]
@@ -189,6 +202,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Memory { command } => {
             run_memory(&paths, command)?;
+        }
+        Command::Personality { command } => {
+            run_personality(&paths, command)?;
         }
         command => {
             let config = Config::load(&paths.config_file())?;
@@ -335,7 +351,10 @@ async fn run_command(
             run_setup(paths, provider, base_url)?;
             return Ok(());
         }
-        Command::Autonomy { .. } | Command::SudoPassword { .. } | Command::Memory { .. } => {
+        Command::Autonomy { .. }
+        | Command::SudoPassword { .. }
+        | Command::Memory { .. }
+        | Command::Personality { .. } => {
             // Handled locally before the daemon runtime starts.
             return Ok(());
         }
@@ -416,6 +435,20 @@ fn run_memory(
                 report.skipped
             );
         }
+    }
+    Ok(())
+}
+
+fn run_personality(
+    paths: &AtlasPaths,
+    command: PersonalityCommand,
+) -> Result<(), Box<dyn std::error::Error>> {
+    paths.ensure_private_dirs()?;
+    let path = paths.personality_file();
+    let personality = load_or_create_personality(&path)?;
+    match command {
+        PersonalityCommand::Path => println!("{}", path.display()),
+        PersonalityCommand::Show => println!("{personality}"),
     }
     Ok(())
 }
