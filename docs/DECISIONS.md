@@ -854,3 +854,40 @@ the bundle privately, loads it, recovers the test master key by passphrase,
 and decrypts two fake records; altering record context fails GCM authentication.
 This still needs tested off-device handling and full service integration. This
 decision does not authorize any privileged commands.
+
+## D049 — Vault key check, locked-session lifecycle, and systemd credential input
+
+`atlas-keep::Vault` owns an unlocked or locked session over `VaultStore`.
+Initialization writes a dedicated encrypted `master-key-check.akc` envelope
+using the same AES-256-GCM envelope format; the marker is bound to owner and
+fixed key-check context. `Vault::open` and `unlock` always load and verify that
+envelope before installing a key, mapping any wrong key or malformed key check
+to `KeyMismatch` without changing session state. `put_record` verifies an
+existing same-context record with the current key before overwriting, so a
+mismatched key or foreign record fails closed and leaves bytes unchanged.
+Record operations reject locked sessions and foreign owners. The in-memory
+master key is `Zeroizing` and dropped/zeroized on lock.
+
+`LockPolicy` requires a nonzero idle timeout (default 300 s) and `apply_event`
+handles typed `VaultEvent::{Activity, Timer, Suspend, ScreenLock, Resume, Lock,
+Stop}`. Timer uses the recorded monotonic activity instant; suspend,
+screen-lock, manual lock and stop lock immediately with a recorded
+`LockReason`. Resume and activity while locked never unlock; only an explicit
+key-backed `unlock` re-verifies the key check.
+
+`MasterKey::load_systemd_credential` reads the fixed
+`atlas-keep-master-key` file from the systemd `$CREDENTIALS_DIRECTORY`
+(`LoadCredentialEncrypted=` already decrypts and authenticates the TPM-sealed
+credential before delivery). It requires a real 0700-or-stricter UID/root
+directory and regular owned non-writable file, ignores symlinks via
+`O_NOFOLLOW`, reads at most 33 bytes and requires exactly 32. `MasterKey`
+redacts debug output and zeroizes on drop.
+
+Tests (`crates/atlas-keep/tests/vault.rs`, 4 passed) cover key-check
+verification, wrong-key open/unlock refusal, no-overwrite on foreign records,
+locked-operation denial, idle/reset/suspend/screen-lock/stop/resume behavior,
+invalid timeout rejection, credential loading, wrong-length/symlink/broad-dir
+rejection, and debug redaction. Full workspace checks passed:
+`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
+-> `passed=228 failed=0`. This does not complete the Keep service unit,
+recovery passphrase prompt, or full-vault rotation.

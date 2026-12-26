@@ -7,8 +7,13 @@ use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
 mod storage;
+mod vault;
 
 pub use storage::{StoreError, VaultStore};
+pub use vault::{
+    KeyLoadError, LockPolicy, LockReason, MasterKey, Vault, VaultEvent, VaultSessionError,
+    DEFAULT_IDLE_LOCK_TIMEOUT, MASTER_KEY_CREDENTIAL_NAME,
+};
 
 const RECOVERY_PBKDF2_ITERATIONS: u32 = 600_000;
 const RECOVERY_SALT_BYTES: usize = 16;

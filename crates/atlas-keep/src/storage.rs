@@ -13,6 +13,8 @@ use crate::{EncryptedEnvelope, RecoveryEnvelope, VaultBackup, VaultError};
 const MAX_STORED_ENVELOPE_BYTES: u64 = 16 * 1024 * 1024 + 256;
 const MAX_RECOVERY_ENVELOPE_BYTES: u64 = 128;
 const MAX_BACKUP_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_KEY_CHECK_BYTES: u64 = 1024;
+const KEY_CHECK_FILE: &str = "master-key-check.akc";
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -112,6 +114,30 @@ impl VaultStore {
             MAX_BACKUP_FILE_BYTES,
         )?)
         .map_err(StoreError::Vault)
+    }
+
+    pub fn store_key_check(&self, envelope: &EncryptedEnvelope) -> Result<(), StoreError> {
+        self.write_atomic(
+            &self.root.join(KEY_CHECK_FILE),
+            &envelope.to_bytes()?,
+            MAX_KEY_CHECK_BYTES,
+        )
+    }
+
+    pub fn load_key_check(&self) -> Result<EncryptedEnvelope, StoreError> {
+        EncryptedEnvelope::from_bytes(
+            &self.read_private_file(&self.root.join(KEY_CHECK_FILE), MAX_KEY_CHECK_BYTES)?,
+        )
+        .map_err(StoreError::Vault)
+    }
+
+    pub fn is_empty(&self) -> Result<bool, StoreError> {
+        let mut entries = fs::read_dir(&self.root)?;
+        match entries.next() {
+            None => Ok(true),
+            Some(Ok(_)) => Ok(false),
+            Some(Err(error)) => Err(StoreError::Io(error)),
+        }
     }
 
     fn record_path(&self, record_id: &str) -> Result<PathBuf, StoreError> {
