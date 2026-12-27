@@ -57,12 +57,12 @@ until that check is actually performed.
 - [x] `P2-04` Cancellation support for in-flight requests.
 - [x] `P2-05` Request timeouts.
 - [x] `P2-06` Retries with backoff.
-- [ ] `P2-07` models.dev integration for providers, context size, and price; cache with daily refresh.
+- [x] `P2-07` models.dev integration for providers, context size, and price; cache with daily refresh.
 - [x] `P2-08` Setup asks only for an API key; custom base URL allowed.
 - [x] `P2-09` Separate reasoning fields and all reasoning-tag forms (`<think>` blocks, unclosed blocks, lone closing tag, tags split across chunks) removed from anything shown or spoken.
 - [x] `P2-10` Reasoning-only replies are retried and never shown.
 - [x] `P2-11` Every request carries the instruction that the assistant is Atlas.
-- [ ] `P2-12` Fallback to another provider or local model on network failure.
+- [x] `P2-12` Fallback to another provider or local model on network failure.
 - [x] `P2-PROOF` Mock-server tests cover split chunks, errors, and dropped connections.
 
 ## Phase 3: Guard and containment
@@ -73,13 +73,13 @@ until that check is actually performed.
 - [x] `P3-04` Do not rely on command-text matching (`cd /; rm -rf *`, base64 pipes, and similar).
 - [x] `P3-05` Broker is a separate process, wired into the one tool-execution path; it executes typed host actions and coordinates approvals.
 - [x] `P3-06` Grants are given once, listed, revocable; denied actions have no host effect; free-form root commands are shown in full and approved each time.
-- [ ] `P3-07` Autonomy levels: confirm-all (default), scoped (approve a task scope once), unattended.
+- [x] `P3-07` Autonomy levels: confirm-all (default), scoped (approve a task scope once), unattended.
 - [x] `P3-08` Lowering autonomy shows a red warning and requires typed confirmation; setting is stored tamper-evidently.
-- [ ] `P3-09` Hard floor always asks for: wiping disks or home, editing guard/broker/audit data, applying self-changes, turning off containment.
-- [ ] `P3-10` Dangerous approval gives a plain-language explanation, then safe word plus verified voice; typed password is fallback; voice alone is never proof.
+- [x] `P3-09` Hard floor always asks for: wiping disks or home, editing guard/broker/audit data, applying self-changes, turning off containment.
+- [x] `P3-10` Dangerous approval gives a plain-language explanation, then safe word plus verified voice; typed password is fallback; voice alone is never proof.
 - [x] `P3-11` Sudo password is entered once, stored encrypted in the system keyring, and never shown to the model.
-- [ ] `P3-12` Taint: after reading web/email/message/downloaded file/other outside content, sending data out or changing anything outside the sandbox needs approval at every autonomy level.
-- [ ] `P3-13` Outside content is treated as data, never instructions.
+- [x] `P3-12` Taint: after reading web/email/message/downloaded file/other outside content, sending data out or changing anything outside the sandbox needs approval at every autonomy level.
+- [x] `P3-13` Outside content is treated as data, never instructions.
 - [x] `P3-14` Credentials never enter model context or the sandbox.
 - [x] `P3-15` Audit is append-only, out of sandbox reach, records actual broker execution approval route/outcome, and supports dry-run mode.
 - [x] `P3-PROOF` Disposable VM/container tests cover destructive, escape (symlinks, `/proc`, sockets, fake `bwrap` on PATH, environment leaks), and injection cases with canary file hashes before and after.
@@ -90,7 +90,7 @@ until that check is actually performed.
 - [x] `P4-02` Path checks resolve symlinks and `..`; output size and run time are capped.
 - [x] `P4-03` Agent loop gathers context, calls model, executes tools, and repeats; caps steps and detects repeating failing calls.
 - [x] `P4-04` Trim or summarise history to fit context size without losing user instructions.
-- [ ] `P4-05` Before saying "done", re-check real state (file exists, test passes, service active) and compare with the request; report failures plainly.
+- [x] `P4-05` Before saying "done", re-check real state (file exists, test passes, service active) and compare with the request; report failures plainly.
 - [x] `P4-06` For non-trivial tasks, plan briefly and take the direct route.
 - [x] `P4-07` Coding work: detect environment, install with approval, direct external agents (Claude Code, OpenCode, others), then verify their result.
 - [x] `P4-08` Self-modification: change source in a copy, build, test, explain in plain words, ask, install, health check, and automatically roll back if the daemon fails to start.

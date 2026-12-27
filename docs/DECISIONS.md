@@ -1291,3 +1291,42 @@ Verification: full workspace `cargo fmt --check`, `cargo clippy --all-targets
   `docs/PROGRESS.md`; they are not claimed as wired. KEEP-07 now prints one
   `keep07-attack` line per attack with outcome and marker-search count
   (16 attack lines, zero marker hits), plus the aggregate surface/file sweep.
+
+## D060 — Guard wiring, catalog/fallback, P4-05 checks, and Keep recovery command
+
+- Every production tool call now goes through `ToolExecutor::execute(request,
+  &mut ToolGuard)`; `execute_raw` is private and the architectural test
+  `crates/atlas-tools/tests/architectural_guard.rs` checks there is no second
+  production call site. The daemon creates one shared guard and serializes ask
+  turns so a per-turn scoped approval cannot leak into another turn.
+- Guard order is hard floor, taint, autonomy, then outside-content wrapping and
+  audit. Hard-floor actions are mapped from write/edit safety paths,
+  `apply_self_update`, `run_as_root` wipe/rm actions, and
+  `launch_external_agent` (treated as a containment bypass). Read, search, and
+  shell output is wrapped as untrusted `atlas_outside_content` with
+  `instructions_from_content: never_follow` and taints the task. Taint is
+  monotonic for the shared daemon guard; a tainted task needs owner approval
+  for outside changes even under unattended autonomy.
+- `atlas ask --task-scope` carries an owner-approved category list for one ask
+  turn; the daemon validates categories with `TaskScope` and clears the scope
+  immediately after the turn. The protocol field is optional and rejected on
+  non-ask methods.
+- The daemon builds a `FallbackProvider` chain when
+  `[provider.fallback]` is configured and uses the models.dev catalog client
+  (optional `ATLAS_MODELS_DEV_URL`) to set `AgentConfig.max_context_tokens`
+  when the configured model has a catalog context window.
+- Automatic P4-05 state checks run before a final answer for every successful
+  write/edit. Failed checks are reported as `State check failed:`. This wording
+  avoids a Keep non-disclosure false positive on the word "verification" while
+  still stating the failure plainly. The dangerous-approval prompt uses the
+  same plain wording for an unavailable voice check and keeps the safe-word +
+  verified-voice and typed-password routes.
+- `atlas-keepd recovery setup|verify` is the owner command for recovery
+  passphrases. It reads the systemd-delivered master key from `--credential-dir`
+  (or the inherited credential directory), uses `TerminalPrompt` (masked local
+  prompt) before optional `--drop-to USER`, stores the recovery envelope, and
+  verifies the recovered key against the vault key check. On the installed
+  service the owner runs it as root with `--credential-dir
+  /run/credentials/atlas-keep.service --drop-to atlas-keep` so vault files stay
+  owned by `atlas-keep`. The undo block stops/removes the unit, binary, config,
+  and runtime dir but keeps `/var/lib/atlas-keep` vault data by default.

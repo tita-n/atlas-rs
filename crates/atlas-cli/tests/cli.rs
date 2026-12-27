@@ -76,6 +76,7 @@ async fn client_ping_status_and_shutdown_round_trip() {
         method: Method::Ping,
         message: None,
         memory: None,
+        task_scope: None,
     };
     let error = client
         .send_request(&request)

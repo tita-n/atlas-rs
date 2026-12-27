@@ -22,9 +22,10 @@ mod vault;
 mod workflow;
 
 pub use access::{
-    open_vault_with_failover, recovery_context, systemd_credential_directory, OpenedVault,
-    PromptError, SecretPrompt, TerminalPrompt, UnlockSource, VaultAccessError,
-    CREDENTIALS_DIRECTORY_ENV, RECOVERY_CONTEXT_PURPOSE, RECOVERY_CONTEXT_RECORD,
+    install_recovery_passphrase, open_vault_with_failover, recovery_context,
+    systemd_credential_directory, verify_recovery_passphrase, OpenedVault, PromptError,
+    SecretPrompt, TerminalPrompt, UnlockSource, VaultAccessError, CREDENTIALS_DIRECTORY_ENV,
+    RECOVERY_CONTEXT_PURPOSE, RECOVERY_CONTEXT_RECORD,
 };
 pub use audit::{AuditError, AuditLog, AuditOutcome, AuditRecord, AuditRoute};
 pub use browser::{

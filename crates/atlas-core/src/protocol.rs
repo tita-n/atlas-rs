@@ -66,6 +66,10 @@ pub struct Request {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryRequest>,
+    /// Categories approved once by the owner for this ask turn when autonomy
+    /// is set to scoped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_scope: Option<Vec<String>>,
 }
 
 impl Request {
@@ -76,6 +80,7 @@ impl Request {
             method,
             message: None,
             memory: None,
+            task_scope: None,
         }
     }
 
@@ -86,6 +91,22 @@ impl Request {
             method: Method::Ask,
             message: Some(message.into()),
             memory: None,
+            task_scope: None,
+        }
+    }
+
+    pub fn ask_with_scope(
+        id: u64,
+        message: impl Into<String>,
+        task_scope: Option<Vec<String>>,
+    ) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            id,
+            method: Method::Ask,
+            message: Some(message.into()),
+            memory: None,
+            task_scope,
         }
     }
 
@@ -96,6 +117,7 @@ impl Request {
             method: Method::Memory,
             message: None,
             memory: Some(memory),
+            task_scope: None,
         }
     }
 
@@ -110,6 +132,8 @@ impl Request {
             message: Option<String>,
             #[serde(default)]
             memory: Option<MemoryRequest>,
+            #[serde(default)]
+            task_scope: Option<Vec<String>>,
         }
 
         let raw: RawRequest = serde_json::from_str(input)?;
@@ -129,6 +153,7 @@ impl Request {
             method,
             message: raw.message,
             memory: raw.memory,
+            task_scope: raw.task_scope,
         })
     }
 }

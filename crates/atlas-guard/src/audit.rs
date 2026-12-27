@@ -107,6 +107,20 @@ impl AuditStore {
             .append_audit_as("atlas-broker", &event, mode.into())?)
     }
 
+    /// Records the guard decision and execution outcome for one tool call.
+    pub fn record_guard_tool(
+        &self,
+        action: &str,
+        route: &str,
+        outcome: &str,
+        mode: AuditRunMode,
+    ) -> Result<bool, AuditError> {
+        let event = AuditEvent::approval("guarded_tool", action, route, outcome)?;
+        Ok(self
+            .database
+            .append_audit_as("atlas-guard", &event, mode.into())?)
+    }
+
     pub fn events(&self) -> Result<Vec<AuditRow>, AuditError> {
         Ok(self.database.audit_events()?)
     }

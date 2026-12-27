@@ -142,6 +142,46 @@ pub fn open_vault_with_failover(
     })
 }
 
+/// Installs or replaces the passphrase recovery envelope for an initialized,
+/// unlocked vault. The caller must already have validated the master key and
+/// collected the passphrase through an owner-only masked prompt.
+pub fn install_recovery_passphrase(
+    vault_root: &std::path::Path,
+    owner: &str,
+    master_key: MasterKey,
+    passphrase: &[u8],
+    now: Instant,
+) -> Result<(), VaultAccessError> {
+    let store = VaultStore::open(vault_root)?;
+    let mut vault = Vault::open(store, owner, master_key, now)?;
+    vault.install_recovery_envelope(passphrase)?;
+    Ok(())
+}
+
+/// Verifies that a recovery passphrase unlocks the vault's actual key check.
+/// This never modifies the vault and never logs or returns the passphrase or
+/// recovered master key.
+pub fn verify_recovery_passphrase(
+    vault_root: &std::path::Path,
+    owner: &str,
+    passphrase: &[u8],
+    now: Instant,
+) -> Result<(), VaultAccessError> {
+    let store = VaultStore::open(vault_root)?;
+    let recovery = match store.load_recovery() {
+        Ok(envelope) => envelope,
+        Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(VaultAccessError::RecoveryUnavailable);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let context = recovery_context(owner)?;
+    let key_bytes = open_recovery_key(passphrase, &context, &recovery)?;
+    let key = MasterKey::from_bytes(&key_bytes)?;
+    let _vault = Vault::open(store, owner, key, now)?;
+    Ok(())
+}
+
 /// Returns systemd's `$CREDENTIALS_DIRECTORY` when set and non-empty.
 pub fn systemd_credential_directory() -> Option<std::ffi::OsString> {
     let value = std::env::var_os(CREDENTIALS_DIRECTORY_ENV)?;

@@ -99,6 +99,7 @@ name = "atlas-agent"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "atlas-core",
  "atlas-llm",
  "atlas-memory",
  "atlas-tools",
@@ -167,9 +168,11 @@ version = "0.1.0"
 dependencies = [
  "atlas-agent",
  "atlas-core",
+ "atlas-guard",
  "atlas-keep",
  "atlas-llm",
  "atlas-memory",
+ "atlas-tools",
  "futures-util",
  "nix",
  "serde_json",
@@ -265,6 +268,8 @@ name = "atlas-tools"
 version = "0.1.0"
 dependencies = [
  "atlas-broker",
+ "atlas-core",
+ "atlas-guard",
  "atlas-sandbox",
  "serde_json",
  "tempfile",

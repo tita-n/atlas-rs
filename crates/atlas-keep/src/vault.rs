@@ -288,6 +288,23 @@ impl Vault {
         &self.owner
     }
 
+    /// Seals the unlocked vault master key under a recovery passphrase and
+    /// atomically stores the recovery envelope in the private vault data dir.
+    pub fn install_recovery_envelope(
+        &mut self,
+        passphrase: &[u8],
+    ) -> Result<(), VaultSessionError> {
+        let context = VaultContext::new(
+            &self.owner,
+            crate::RECOVERY_CONTEXT_RECORD,
+            crate::RECOVERY_CONTEXT_PURPOSE,
+        )?;
+        let master = self.master.as_ref().ok_or(VaultSessionError::Locked)?;
+        let envelope = seal_recovery_key(&master[..], passphrase, &context)?;
+        self.store.store_recovery(&envelope)?;
+        Ok(())
+    }
+
     pub fn key_id(&self) -> &str {
         &self.key_id
     }

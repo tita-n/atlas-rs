@@ -194,6 +194,8 @@ fn saves_config_privately_and_rejects_symlinks() {
         kind: atlas_core::config::ProviderKind::Openai,
         api_key: "sk-saved".to_owned(),
         base_url: Some("https://example.test/v1".to_owned()),
+        model: None,
+        fallback: None,
     });
     config.save(&path).expect("save config");
     let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;

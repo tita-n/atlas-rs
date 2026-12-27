@@ -202,7 +202,7 @@ keep07: attacks=16 markers=9 surfaces=24 files=170 marker_hits=0
 keep07-container-sweep: markers=9 files=0 marker_hits=0
 ```
 
-- Keep items not proven on the real installed service right now: the live install was undone in the previous KEEP-02 session, so currently there is no running `atlas-keep.service`, no live `atlas-keep` user/TPM credential check, and no real-service recovery proof. Earlier live proof (recorded in KEEP-02) did show the `atlas-keep` user, TPM2-sealed credential, active service, and status socket, but that host state no longer exists. Recovery on a real installed service is not proven; the daemon/installer path has no owner command to create/verify a passphrase recovery envelope, so only test-modeled recovery failover is currently proven. This requires a user-run sudo block; it was not executed by the agent:
+- Keep installed-service recovery status: the owner command now exists as `atlas-keepd recovery setup|verify`, using the masked `TerminalPrompt` (two prompts for setup, one for verify), loading the systemd TPM2-delivered master key before an optional `--drop-to` privilege drop, sealing the recovery envelope, and re-opening the actual key check to verify the passphrase. Library tests in `crates/atlas-keep/tests/recovery.rs` cover install/verify, wrong passphrase, wrong owner, replacement, missing envelope, short passphrase refusal, and CLI help; `cargo test -p atlas-keep --test recovery` passed 5/5. The live installed-service proof is still pending user-run sudo blocks because no live Keep service exists on the host and the agent does not run sudo/TPM commands:
 
 ```bash
 cd /home/titan/atlas-rust
@@ -210,15 +210,25 @@ cargo build --release -p atlas-keep
 sudo bash -c '
 set -euo pipefail
 getent passwd atlas-keep >/dev/null || useradd --system --user-group --home-dir /var/lib/atlas-keep --shell /usr/sbin/nologin atlas-keep
-cd /home/titan/atlas-rust
 ./scripts/install-keep-system.sh titan
 systemctl is-active atlas-keep.service
-systemctl show -p User -p LoadCredentialEncrypted -p StateDirectory -p RuntimeDirectory atlas-keep.service
-stat -c "%a %U:%G %n" /etc/atlas-keep /etc/atlas-keep/master-key.cred /var/lib/atlas-keep /run/atlas-keep/agent.sock
+/usr/local/libexec/atlas-keepd recovery setup --owner titan --credential-dir /run/credentials/atlas-keep.service --drop-to atlas-keep
 '
 ```
 
-  Undo steps (run as the owner with sudo):
+  Expected output includes `active`, then masked prompts `New Keep recovery passphrase:` and `Confirm Keep recovery passphrase:` with no echo, then `Keep recovery passphrase installed and verified for owner titan.`
+
+```bash
+sudo bash -c '
+set -euo pipefail
+systemctl is-active atlas-keep.service
+/usr/local/libexec/atlas-keepd recovery verify --owner titan --drop-to atlas-keep
+'
+```
+
+  Expected output includes `active`, then a masked `Keep recovery passphrase:` prompt with no echo, then `Keep recovery passphrase verified for owner titan.`
+
+  Undo steps (run as the owner with sudo; vault data under `/var/lib/atlas-keep` is kept by default):
 
 ```bash
 sudo bash -c '
@@ -227,11 +237,15 @@ systemctl disable --now atlas-keep.service || true
 rm -f /etc/systemd/system/atlas-keep.service
 systemctl daemon-reload
 rm -f /usr/local/libexec/atlas-keepd
-rm -rf /etc/atlas-keep /var/lib/atlas-keep /run/atlas-keep
+rm -rf /etc/atlas-keep /run/atlas-keep
 '
 ```
 
+  To delete the preserved vault data as well, the owner can run `sudo rm -rf /var/lib/atlas-keep` separately.
+
 - Phase 5 checks after the wiring/doc changes: `cargo fmt --check` passed; `cargo clippy --all-targets -- -D warnings` passed; full `cargo test` passed with `TOTAL_PASSED=293 TOTAL_FAILED=0` (including `memory_live`, `memory`, `memory_phase5`, `memory_prompt`, daemon tests, and KEEP adversarial tests).
+- Branch `phase5-guard-wiring` (not merged yet): wired the single `ToolGuard` into the live daemon/agent path, added a private `execute_raw` behind guarded `ToolExecutor::execute`, guarded audit rows, a shared monotonic task taint, outside-content wrapping for read/search/shell output, automatic state checks before done, per-turn scoped approval via `atlas ask --task-scope`, daemon provider fallback, models.dev catalog context limits, and `atlas-keepd recovery setup|verify`. Architectural test `crates/atlas-tools/tests/architectural_guard.rs` passes and fails if any production tool call bypasses the guard.
+- Live CLI/daemon proof for this branch ran only inside a throwaway bubblewrap container (`scripts/run-phase5-live-proof.sh`): `PHASE5_LIVE_PROOF_PASS`, exit 0; `audit checks passed: 12 expectations across 17 rows`; `fallback proof ok: primary 500 -> fallback 200; primary 401 -> 0 fallback calls`; `catalog proof ok: fetched models.dev, cached tiny-model, context budget 4 enforced`. Hard-floor proofs (write to guard path, wipe home, wipe disk `/dev/sda`, external-agent containment bypass, self-update) were refused under unattended with no sentinel/home/candidate side effects; dangerous-approval output included the plain-language explanation and both approval routes; taint refused a host change under unattended after a read; outside content reached the mock model wrapped in `atlas_outside_content` with `trust:untrusted` and `instructions_from_content:never_follow`; scoped allowed one approved turn and refused the next scope-less turn; confirm-all refused; P4-05 reported `State check failed` for a removed written file and reported no failure for a kept file. Full workspace after this branch: `cargo fmt --check` passed; `cargo clippy --all-targets -- -D warnings` passed; `cargo test --workspace` passed with `TOTAL_PASSED=300 TOTAL_FAILED=0`. Merge to `main` is waiting on the installed-service Keep recovery proof above.
 
 ## Phase 2 report
 

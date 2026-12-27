@@ -257,6 +257,8 @@ async fn live_daemon_uses_memory_across_restarts() {
             kind: ProviderKind::Openai,
             api_key: "sk-test".to_owned(),
             base_url: Some(format!("http://{address}/v1")),
+            model: None,
+            fallback: None,
         }),
         ..Config::default()
     };

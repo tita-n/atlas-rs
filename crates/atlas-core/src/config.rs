@@ -164,6 +164,42 @@ impl fmt::Display for ProviderKind {
     }
 }
 
+/// Optional fallback endpoint tried after eligible network/transient errors.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FallbackProviderConfig {
+    pub kind: ProviderKind,
+    pub api_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl fmt::Debug for FallbackProviderConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FallbackProviderConfig")
+            .field("kind", &self.kind)
+            .field("api_key", &"[REDACTED]")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
+impl FallbackProviderConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        validate_endpoint(
+            self.kind,
+            &self.api_key,
+            self.base_url.as_deref(),
+            self.model.as_deref(),
+            "provider.fallback",
+        )
+    }
+}
+
 /// Configured model provider credentials and optional custom endpoint.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -172,6 +208,10 @@ pub struct ProviderConfig {
     pub api_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<FallbackProviderConfig>,
 }
 
 impl fmt::Debug for ProviderConfig {
@@ -181,29 +221,63 @@ impl fmt::Debug for ProviderConfig {
             .field("kind", &self.kind)
             .field("api_key", &"[REDACTED]")
             .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("fallback", &self.fallback)
             .finish()
     }
 }
 
 impl ProviderConfig {
     fn validate(&self) -> Result<(), ConfigError> {
-        if self.api_key.trim().is_empty() {
-            return Err(ConfigError::Invalid {
-                message: "provider.api_key must not be empty".to_owned(),
-            });
-        }
-        if self.api_key.chars().any(char::is_control) {
-            return Err(ConfigError::Invalid {
-                message: "provider.api_key must not contain control characters".to_owned(),
-            });
-        }
-        if let Some(base_url) = &self.base_url {
-            validate_base_url(base_url).map_err(|reason| ConfigError::Invalid {
-                message: format!("provider.base_url {reason}"),
-            })?;
+        validate_endpoint(
+            self.kind,
+            &self.api_key,
+            self.base_url.as_deref(),
+            self.model.as_deref(),
+            "provider",
+        )?;
+        if let Some(fallback) = &self.fallback {
+            fallback.validate()?;
         }
         Ok(())
     }
+}
+
+fn validate_endpoint(
+    _kind: ProviderKind,
+    api_key: &str,
+    base_url: Option<&str>,
+    model: Option<&str>,
+    prefix: &str,
+) -> Result<(), ConfigError> {
+    if api_key.trim().is_empty() {
+        return Err(ConfigError::Invalid {
+            message: format!("{prefix}.api_key must not be empty"),
+        });
+    }
+    if api_key.chars().any(char::is_control) {
+        return Err(ConfigError::Invalid {
+            message: format!("{prefix}.api_key must not contain control characters"),
+        });
+    }
+    if let Some(base_url) = base_url {
+        validate_base_url(base_url).map_err(|reason| ConfigError::Invalid {
+            message: format!("{prefix}.base_url {reason}"),
+        })?;
+    }
+    if let Some(model) = model {
+        if model.trim().is_empty() {
+            return Err(ConfigError::Invalid {
+                message: format!("{prefix}.model must not be empty"),
+            });
+        }
+        if model.chars().any(char::is_control) {
+            return Err(ConfigError::Invalid {
+                message: format!("{prefix}.model must not contain control characters"),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn validate_base_url(raw: &str) -> Result<(), String> {

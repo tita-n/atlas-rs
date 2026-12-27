@@ -1,12 +1,15 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+mod support;
+
 use atlas_agent::{Agent, AgentConfig};
 use atlas_llm::{
     CancellationToken, CompletionRequest, CompletionResponse, FinishReason, Provider,
     ProviderError, ProviderStream, Role,
 };
 use atlas_memory::{load_or_create_personality, save_personality, Database, MessageRole};
+use support::test_guard;
 
 #[derive(Clone)]
 struct RecordingProvider {
@@ -85,9 +88,10 @@ async fn memory_prompt_reaches_model_request_after_restart() {
     let provider = RecordingProvider {
         requests: Arc::new(Mutex::new(Vec::new())),
     };
+    let _guard = test_guard(root.path());
     let agent = Agent::new(
         Arc::new(provider.clone()),
-        root.path(),
+        _guard.guard.clone(),
         AgentConfig {
             model: "test-model".to_owned(),
             max_steps: 2,

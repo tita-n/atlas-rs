@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 futures-util.workspace = true
 libc.workspace = true
-nix = { workspace = true, features = ["fs", "mman", "resource", "socket"] }
+nix = { workspace = true, features = ["fs", "mman", "process", "resource", "socket", "user"] }
 regex.workspace = true
 ring.workspace = true
 rpassword.workspace = true
