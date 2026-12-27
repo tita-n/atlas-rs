@@ -423,7 +423,7 @@ fn stale_rotation_staging_is_cleaned_and_unexpected_root_entries_fail_closed() {
     fs::write(&stray, b"not-part-of-vault").expect("stray file");
     assert!(matches!(
         VaultStore::open(&root),
-        Err(StoreError::UnsafeDirectory)
+        Err(StoreError::UnsafeDirectory { .. })
     ));
     fs::remove_file(&stray).expect("remove stray");
 
@@ -431,7 +431,7 @@ fn stale_rotation_staging_is_cleaned_and_unexpected_root_entries_fail_closed() {
     std::os::unix::fs::symlink(temp.path(), &linked).expect("staging symlink");
     assert!(matches!(
         VaultStore::open(&root),
-        Err(StoreError::UnsafeDirectory)
+        Err(StoreError::UnsafeDirectory { .. })
     ));
     fs::remove_file(&linked).expect("remove symlink");
     let store = VaultStore::open(&root).expect("store reopens after cleanup");

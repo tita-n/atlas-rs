@@ -187,6 +187,8 @@ fn run_recovery(
         credential_dir,
         drop_to,
     };
+    let paths = KeepPaths::new(options.state_dir.clone())?;
+    let vault_root = paths.vault_root();
     if setup {
         let master_key = MasterKey::load_systemd_credential(options.credential_dir.as_deref())?;
         let first = prompt.read_secret("New Keep recovery passphrase")?;
@@ -196,13 +198,13 @@ fn run_recovery(
         }
         drop_privileges(options.drop_to.as_deref())?;
         install_recovery_passphrase(
-            &options.state_dir,
+            &vault_root,
             &options.owner,
             master_key,
             &first,
             Instant::now(),
         )?;
-        verify_recovery_passphrase(&options.state_dir, &options.owner, &first, Instant::now())?;
+        verify_recovery_passphrase(&vault_root, &options.owner, &first, Instant::now())?;
         println!(
             "Keep recovery passphrase installed and verified for owner {}.",
             options.owner
@@ -210,12 +212,7 @@ fn run_recovery(
     } else {
         let passphrase = prompt.read_secret("Keep recovery passphrase")?;
         drop_privileges(options.drop_to.as_deref())?;
-        verify_recovery_passphrase(
-            &options.state_dir,
-            &options.owner,
-            &passphrase,
-            Instant::now(),
-        )?;
+        verify_recovery_passphrase(&vault_root, &options.owner, &passphrase, Instant::now())?;
         println!(
             "Keep recovery passphrase verified for owner {}.",
             options.owner

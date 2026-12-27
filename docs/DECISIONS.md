@@ -1330,3 +1330,11 @@ Verification: full workspace `cargo fmt --check`, `cargo clippy --all-targets
   /run/credentials/atlas-keep.service --drop-to atlas-keep` so vault files stay
   owned by `atlas-keep`. The undo block stops/removes the unit, binary, config,
   and runtime dir but keeps `/var/lib/atlas-keep` vault data by default.
+- Recovery commands resolve the vault store root with
+  `KeepPaths::vault_root()` (`<state-dir>/vault`) before calling `VaultStore`;
+  they previously passed `<state-dir>` itself, which failed the vault-root
+  entry check even though the state directory was a valid 0700 directory.
+  `StoreError::UnsafeDirectory` keeps the same strict checks but now reports the
+  checked path and the failed condition. The new active-service recovery CLI
+  test runs `serve` first, then `recovery setup` and `recovery verify` with the
+  install-command flags.
