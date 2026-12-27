@@ -16,15 +16,17 @@ use atlas_core::protocol::{
 };
 use atlas_core::state::{AssistantState, AssistantStateMachine, InvalidTransition};
 use atlas_core::PROTOCOL_VERSION;
+use atlas_guard::autonomy::{ActionCategory, TaskScope};
 use atlas_keep::{filter_message_for_model, sanitize_model_output, FilteredMessage, KnownSecrets};
 use atlas_llm::{
-    AnthropicProvider, Message as LlmMessage, OpenAiProvider, Provider, ProviderError, RetryPolicy,
-    RetryingProvider, Role as LlmRole,
+    AnthropicProvider, FallbackProvider, FallbackTarget, Message as LlmMessage, ModelCatalogClient,
+    OpenAiProvider, Provider, ProviderError, RetryPolicy, RetryingProvider, Role as LlmRole,
 };
 use atlas_memory::{
     load_or_create_personality, CorrectionExtractor, Database, FactExtractor, MemoryError,
     MessageRole,
 };
+use atlas_tools::{ToolGuard, ToolGuardConfig, ToolGuardError};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{signal, SignalKind};
@@ -63,11 +65,48 @@ impl Daemon {
             Some(provider) => Some(build_provider(provider)?),
             None => None,
         };
+        let configured_model = config
+            .provider
+            .as_ref()
+            .and_then(|provider| provider.model.clone());
+        let catalog_provider = config
+            .provider
+            .as_ref()
+            .map(|provider| match provider.kind {
+                ProviderKind::Openai => "openai",
+                ProviderKind::Anthropic => "anthropic",
+            });
+        let catalog_client = match ModelCatalogClient::new(paths.model_catalog_file()) {
+            Ok(client) => match std::env::var("ATLAS_MODELS_DEV_URL") {
+                Ok(url) if !url.trim().is_empty() => match client.with_source_url(url) {
+                    Ok(client) => Some(client),
+                    Err(error) => {
+                        tracing::warn!(%error, "ignoring invalid models.dev mirror URL");
+                        None
+                    }
+                },
+                _ => Some(client),
+            },
+            Err(error) => {
+                tracing::warn!(%error, "could not initialize model catalog client");
+                None
+            }
+        };
         let workspace = resolve_workspace(paths);
 
         let socket_path = paths.socket_file();
         let listener = bind_listener(&socket_path)?;
         let socket_guard = SocketGuard { path: socket_path };
+
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| paths.config_dir.clone());
+        let guard = ToolGuard::new(ToolGuardConfig {
+            workspace: workspace.clone(),
+            home,
+            paths: paths.clone(),
+            task_scope: None,
+        })?;
 
         let started_at_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -82,7 +121,11 @@ impl Daemon {
             assistant: Mutex::new(AssistantStateMachine::new(AssistantState::Offline)),
             paths: paths.clone(),
             provider,
-            workspace,
+            configured_model,
+            catalog_provider,
+            catalog_client,
+            guard: Arc::new(Mutex::new(guard)),
+            ask_lock: tokio::sync::Mutex::new(()),
             database: tokio::sync::Mutex::new(database),
         });
         state.set_state(AssistantState::Idle)?;
@@ -181,7 +224,11 @@ struct DaemonState {
     assistant: Mutex<AssistantStateMachine>,
     paths: AtlasPaths,
     provider: Option<Arc<dyn Provider>>,
-    workspace: PathBuf,
+    configured_model: Option<String>,
+    catalog_provider: Option<&'static str>,
+    catalog_client: Option<ModelCatalogClient>,
+    guard: Arc<Mutex<ToolGuard>>,
+    ask_lock: tokio::sync::Mutex<()>,
     database: tokio::sync::Mutex<Database>,
 }
 
@@ -343,19 +390,23 @@ fn workspace_candidate_is_usable(path: &Path) -> bool {
     true
 }
 
-fn build_provider(provider: &ProviderConfig) -> Result<Arc<dyn Provider>, DaemonError> {
-    let built: Arc<dyn Provider> = match provider.kind {
+fn build_endpoint(
+    kind: ProviderKind,
+    api_key: &str,
+    base_url: Option<&str>,
+) -> Result<Arc<dyn Provider>, DaemonError> {
+    let built: Arc<dyn Provider> = match kind {
         ProviderKind::Openai => {
-            let inner = match &provider.base_url {
-                Some(url) => OpenAiProvider::new(url, &provider.api_key)?,
-                None => OpenAiProvider::with_default_url(&provider.api_key)?,
+            let inner = match base_url {
+                Some(url) => OpenAiProvider::new(url, api_key)?,
+                None => OpenAiProvider::with_default_url(api_key)?,
             };
             Arc::new(RetryingProvider::new(inner, RetryPolicy::new(3)))
         }
         ProviderKind::Anthropic => {
-            let inner = match &provider.base_url {
-                Some(url) => AnthropicProvider::new(url, &provider.api_key)?,
-                None => AnthropicProvider::with_default_url(&provider.api_key)?,
+            let inner = match base_url {
+                Some(url) => AnthropicProvider::new(url, api_key)?,
+                None => AnthropicProvider::with_default_url(api_key)?,
             };
             Arc::new(RetryingProvider::new(inner, RetryPolicy::new(3)))
         }
@@ -363,8 +414,46 @@ fn build_provider(provider: &ProviderConfig) -> Result<Arc<dyn Provider>, Daemon
     Ok(built)
 }
 
+fn build_provider(provider: &ProviderConfig) -> Result<Arc<dyn Provider>, DaemonError> {
+    let primary = build_endpoint(
+        provider.kind,
+        &provider.api_key,
+        provider.base_url.as_deref(),
+    )?;
+    if let Some(fallback) = &provider.fallback {
+        let fallback_endpoint = build_endpoint(
+            fallback.kind,
+            &fallback.api_key,
+            fallback.base_url.as_deref(),
+        )?;
+        let mut fallback_target = FallbackTarget::new(fallback_endpoint);
+        if let Some(model) = &fallback.model {
+            fallback_target = fallback_target.with_model(model.clone());
+        }
+        let chained = FallbackProvider::new([FallbackTarget::new(primary), fallback_target])?;
+        return Ok(Arc::new(chained));
+    }
+    Ok(primary)
+}
+
 fn has_unexpected_params(request: &Request) -> bool {
-    request.message.is_some() || request.memory.is_some()
+    request.message.is_some() || request.memory.is_some() || request.task_scope.is_some()
+}
+
+fn parse_task_scope(values: Option<Vec<String>>) -> Result<Option<TaskScope>, String> {
+    let Some(values) = values else {
+        return Ok(None);
+    };
+    let mut categories = Vec::with_capacity(values.len());
+    for value in values {
+        let category = value
+            .parse::<ActionCategory>()
+            .map_err(|_| format!("unknown task scope category: {value}"))?;
+        categories.push(category);
+    }
+    let scope =
+        TaskScope::new(categories).map_err(|_| "task scope must not be empty".to_owned())?;
+    Ok(Some(scope))
 }
 
 async fn handle_line(line: &str, state: &DaemonState) -> (Response, bool) {
@@ -407,12 +496,17 @@ async fn handle_line(line: &str, state: &DaemonState) -> (Response, bool) {
                     if request.memory.is_some() {
                         invalid_request(id, "ask does not take memory parameters")
                     } else {
-                        handle_ask(id, request.message, state).await
+                        match parse_task_scope(request.task_scope) {
+                            Ok(task_scope) => {
+                                handle_ask(id, request.message, task_scope, state).await
+                            }
+                            Err(error) => invalid_request(id, error),
+                        }
                     }
                 }
                 Method::Memory => {
-                    if request.message.is_some() {
-                        invalid_request(id, "memory does not take a message")
+                    if request.message.is_some() || request.task_scope.is_some() {
+                        invalid_request(id, "memory does not take message or task scope")
                     } else {
                         match request.memory {
                             Some(memory) => handle_memory(id, memory, state).await,
@@ -452,7 +546,12 @@ fn internal_error(id: u64, message: impl Into<String>) -> Response {
     Response::error(id, ErrorCode::InternalError, message)
 }
 
-async fn handle_ask(id: u64, message: Option<String>, state: &DaemonState) -> Response {
+async fn handle_ask(
+    id: u64,
+    message: Option<String>,
+    task_scope: Option<TaskScope>,
+    state: &DaemonState,
+) -> Response {
     let Some(message) = message else {
         return invalid_request(id, "ask requires a non-empty message");
     };
@@ -463,6 +562,7 @@ async fn handle_ask(id: u64, message: Option<String>, state: &DaemonState) -> Re
     let Some(provider) = &state.provider else {
         return invalid_request(id, "model provider is not configured; run atlas setup");
     };
+    let _turn = state.ask_lock.lock().await;
 
     // KEEP-05: agent message surfaces pass through Keep's non-disclosure filter
     // before they reach the model or persistent memory.
@@ -511,13 +611,57 @@ async fn handle_ask(id: u64, message: Option<String>, state: &DaemonState) -> Re
         messages.push(LlmMessage::text(LlmRole::User, visible.clone()));
     }
 
-    let agent_config = AgentConfig::default();
+    let mut agent_config = AgentConfig::default();
+    if let Some(model) = &state.configured_model {
+        agent_config.model = model.clone();
+    }
+    if let (Some(model), Some(client), Some(provider_id)) = (
+        state.configured_model.as_deref(),
+        state.catalog_client.as_ref(),
+        state.catalog_provider,
+    ) {
+        match client.load(SystemTime::now()).await {
+            Ok(catalog) => {
+                if let Some(entry) = catalog.model(provider_id, model) {
+                    if let Some(context_window) = entry.context_window {
+                        if let Ok(tokens) = usize::try_from(context_window) {
+                            if tokens > 0 {
+                                agent_config.max_context_tokens = tokens;
+                            }
+                        }
+                    }
+                    tracing::debug!(
+                        provider = provider_id,
+                        model,
+                        context_window = entry.context_window,
+                        "applied models.dev catalog metadata"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "model catalog unavailable; keeping default context budget");
+            }
+        }
+    }
     let model = agent_config.model.clone();
-    let agent = match Agent::new(Arc::clone(provider), &state.workspace, agent_config) {
+    let agent = match Agent::new(Arc::clone(provider), Arc::clone(&state.guard), agent_config) {
         Ok(agent) => agent,
         Err(error) => return internal_error(id, format!("agent error: {error}")),
     };
-    let result = match agent.run_with_context(messages).await {
+    {
+        let mut guard = match state.guard.lock() {
+            Ok(guard) => guard,
+            Err(_) => return internal_error(id, "tool guard is unavailable"),
+        };
+        guard.set_task_scope(task_scope);
+    }
+    let result = agent.run_with_context(messages).await;
+    {
+        if let Ok(mut guard) = state.guard.lock() {
+            guard.set_task_scope(None);
+        }
+    }
+    let result = match result {
         Ok(result) => result,
         Err(error) => return internal_error(id, format!("turn failed: {error}")),
     };
@@ -756,6 +900,8 @@ pub enum DaemonError {
     Memory(#[from] MemoryError),
     #[error(transparent)]
     Provider(#[from] ProviderError),
+    #[error(transparent)]
+    Guard(#[from] ToolGuardError),
     #[error("daemon is already running at {0}")]
     AlreadyRunning(PathBuf),
     #[error("unsafe socket path {path}: {reason}")]

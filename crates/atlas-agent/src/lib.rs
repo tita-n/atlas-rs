@@ -1,13 +1,12 @@
 //! Bounded gather/model/tool/repeat loop for Atlas.
 
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use atlas_llm::{
     CompletionRequest, Message, Provider, ProviderError, Role, ToolCall, ToolDefinition,
 };
-use atlas_tools::{ToolExecutor, ToolRequest};
+use atlas_tools::{ToolExecutor, ToolGuard, ToolRequest};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
@@ -79,20 +78,23 @@ pub enum AgentError {
     InvalidToolArguments { name: String, reason: &'static str },
     #[error("tool call arguments could not be serialized")]
     SerializeToolCall,
-    #[error("tool executor could not be initialized: {0}")]
+    #[error("tool execution failed: {0}")]
     ToolExecutor(#[from] atlas_tools::ToolError),
+    #[error("tool guard is unavailable")]
+    ToolGuardUnavailable,
 }
 
 pub struct Agent {
     provider: Arc<dyn Provider>,
     tools: ToolExecutor,
+    guard: Arc<Mutex<ToolGuard>>,
     config: AgentConfig,
 }
 
 impl Agent {
     pub fn new(
         provider: Arc<dyn Provider>,
-        workspace: impl AsRef<Path>,
+        guard: Arc<Mutex<ToolGuard>>,
         config: AgentConfig,
     ) -> Result<Self, AgentError> {
         if config.model.trim().is_empty() {
@@ -115,9 +117,15 @@ impl Agent {
                 reason: "max_context_tokens must be greater than zero",
             });
         }
+        let workspace = guard
+            .lock()
+            .map_err(|_| AgentError::ToolGuardUnavailable)?
+            .workspace()
+            .to_path_buf();
         Ok(Self {
             provider,
             tools: ToolExecutor::new(workspace)?,
+            guard,
             config,
         })
     }
@@ -158,7 +166,7 @@ impl Agent {
             .filter(|verification| !verification.passed)
             .collect::<Vec<_>>();
         if !failed.is_empty() {
-            result.answer.push_str("\n\nVerification failed:");
+            result.answer.push_str("\n\nState check failed:");
             for verification in failed {
                 result.answer.push_str(&format!(
                     "\n- {}: {}",
@@ -188,6 +196,7 @@ impl Agent {
         let mut steps = 0usize;
         let mut tool_calls = 0usize;
         let mut failing_calls: BTreeMap<String, usize> = BTreeMap::new();
+        let mut pending_checks: Vec<VerificationCheck> = Vec::new();
 
         loop {
             if steps >= self.config.max_steps {
@@ -209,12 +218,13 @@ impl Agent {
                 .await?;
             steps += 1;
             if response.tool_calls.is_empty() {
-                return Ok(AgentResult {
+                let result = AgentResult {
                     answer: response.content,
                     steps,
                     tool_calls,
                     verifications: Vec::new(),
-                });
+                };
+                return Ok(self.apply_checks(result, &pending_checks));
             }
             if steps >= self.config.max_steps {
                 return Err(AgentError::StepLimit {
@@ -250,8 +260,13 @@ impl Agent {
                 .map_err(|_| AgentError::SerializeToolCall)?;
                 let result = self.execute_tool_call(&call);
                 match result {
-                    Ok(text) => {
+                    Ok((text, check)) => {
                         failing_calls.remove(&key);
+                        if let Some(check) = check {
+                            if !pending_checks.contains(&check) {
+                                pending_checks.push(check);
+                            }
+                        }
                         messages.push(tool_message(&call, &text));
                     }
                     Err(error) => {
@@ -271,22 +286,64 @@ impl Agent {
         }
     }
 
-    fn execute_tool_call(&self, call: &ToolCall) -> Result<String, AgentError> {
+    fn execute_tool_call(
+        &self,
+        call: &ToolCall,
+    ) -> Result<(String, Option<VerificationCheck>), AgentError> {
         let request = request_from_call(call)?;
-        let output = self.tools.execute(request)?;
+        let check = match &request {
+            ToolRequest::Write { path, .. } | ToolRequest::Edit { path, .. } => {
+                Some(VerificationCheck::FileExists(path.clone()))
+            }
+            _ => None,
+        };
+        let output = self.execute_guarded(request)?;
         let truncation = if output.truncated {
             "\n[tool output truncated]"
         } else {
             ""
         };
-        Ok(format!("{}{}", output.text, truncation))
+        Ok((format!("{}{}", output.text, truncation), check))
+    }
+
+    fn execute_guarded(&self, request: ToolRequest) -> Result<atlas_tools::ToolOutput, AgentError> {
+        let mut guard = self
+            .guard
+            .lock()
+            .map_err(|_| AgentError::ToolGuardUnavailable)?;
+        Ok(self.tools.execute(request, &mut guard)?)
+    }
+
+    fn apply_checks(&self, mut result: AgentResult, checks: &[VerificationCheck]) -> AgentResult {
+        if checks.is_empty() {
+            return result;
+        }
+        let verifications = checks
+            .iter()
+            .map(|check| self.verify(check))
+            .collect::<Vec<_>>();
+        let failed = verifications
+            .iter()
+            .filter(|verification| !verification.passed)
+            .collect::<Vec<_>>();
+        if !failed.is_empty() {
+            result.answer.push_str("\n\nState check failed:");
+            for verification in failed {
+                result.answer.push_str(&format!(
+                    "\n- {}: {}",
+                    verification.description, verification.detail
+                ));
+            }
+        }
+        result.verifications.extend(verifications);
+        result
     }
 
     fn verify(&self, check: &VerificationCheck) -> VerificationResult {
         match check {
             VerificationCheck::FileExists(path) => {
                 let description = format!("file exists: {}", path.display());
-                match self.tools.execute(ToolRequest::Read { path: path.clone() }) {
+                match self.execute_guarded(ToolRequest::Read { path: path.clone() }) {
                     Ok(_) => VerificationResult {
                         description,
                         passed: true,
@@ -301,7 +358,7 @@ impl Agent {
             }
             VerificationCheck::CommandSucceeds(command) => {
                 let description = format!("command succeeds: {command}");
-                match self.tools.execute(ToolRequest::Shell {
+                match self.execute_guarded(ToolRequest::Shell {
                     command: command.clone(),
                 }) {
                     Ok(output) => VerificationResult {

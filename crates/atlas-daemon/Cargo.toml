@@ -12,9 +12,11 @@ workspace = true
 [dependencies]
 atlas-agent = { path = "../atlas-agent" }
 atlas-core = { path = "../atlas-core" }
+atlas-guard = { path = "../atlas-guard" }
 atlas-keep = { path = "../atlas-keep" }
 atlas-llm = { path = "../atlas-llm" }
 atlas-memory = { path = "../atlas-memory" }
+atlas-tools = { path = "../atlas-tools" }
 futures-util.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

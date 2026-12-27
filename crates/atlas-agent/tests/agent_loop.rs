@@ -2,11 +2,14 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+mod support;
+
 use atlas_agent::{Agent, AgentConfig, AgentError, VerificationCheck};
 use atlas_llm::{
     CancellationToken, CompletionRequest, CompletionResponse, FinishReason, Message, Provider,
     ProviderError, ProviderStream, Role, ToolCall,
 };
+use support::test_guard;
 
 #[derive(Clone)]
 struct ScriptedProvider {
@@ -91,9 +94,10 @@ async fn gathers_context_executes_tool_and_returns_followup_answer() {
         ),
         completion("The file was created and verified.", vec![]),
     ]);
+    let _guard = test_guard(root.path());
     let agent = Agent::new(
         Arc::new(provider.clone()),
-        root.path(),
+        _guard.guard.clone(),
         AgentConfig {
             model: "test-model".to_owned(),
             max_steps: 4,
@@ -168,9 +172,10 @@ async fn max_step_limit_stops_before_an_extra_tool_execution() {
             serde_json::json!({"path":"should-not-exist","content":"no"}),
         )],
     )]);
+    let _guard = test_guard(root.path());
     let agent = Agent::new(
         Arc::new(provider.clone()),
-        root.path(),
+        _guard.guard.clone(),
         AgentConfig {
             model: "test-model".to_owned(),
             max_steps: 1,
@@ -205,9 +210,10 @@ async fn repeated_identical_tool_failures_stop_the_loop() {
         ),
         completion("should never be requested", vec![]),
     ]);
+    let _guard = test_guard(root.path());
     let agent = Agent::new(
         Arc::new(provider.clone()),
-        root.path(),
+        _guard.guard.clone(),
         AgentConfig {
             model: "test-model".to_owned(),
             max_steps: 5,
@@ -237,9 +243,10 @@ async fn malformed_and_unknown_tool_calls_are_reported_to_model() {
         ),
         completion("I cannot run that tool.", vec![]),
     ]);
+    let _guard = test_guard(root.path());
     let agent = Agent::new(
         Arc::new(provider.clone()),
-        root.path(),
+        _guard.guard.clone(),
         AgentConfig {
             model: "test-model".to_owned(),
             max_steps: 3,
@@ -265,9 +272,10 @@ async fn malformed_and_unknown_tool_calls_are_reported_to_model() {
 async fn context_budget_drops_old_assistant_tool_history_but_keeps_instructions() {
     let root = tempfile::tempdir().expect("workspace");
     let provider = ScriptedProvider::new([completion("done", vec![])]);
+    let _guard = test_guard(root.path());
     let agent = Agent::new(
         Arc::new(provider.clone()),
-        root.path(),
+        _guard.guard.clone(),
         AgentConfig {
             model: "test-model".to_owned(),
             max_steps: 2,
@@ -307,9 +315,10 @@ async fn context_budget_drops_old_assistant_tool_history_but_keeps_instructions(
 async fn context_budget_fails_instead_of_dropping_user_instructions() {
     let root = tempfile::tempdir().expect("workspace");
     let provider = ScriptedProvider::new([completion("should not run", vec![])]);
+    let _guard = test_guard(root.path());
     let agent = Agent::new(
         Arc::new(provider.clone()),
-        root.path(),
+        _guard.guard.clone(),
         AgentConfig {
             model: "test-model".to_owned(),
             max_steps: 2,
@@ -332,9 +341,10 @@ async fn context_budget_fails_instead_of_dropping_user_instructions() {
 async fn verified_run_checks_real_file_and_command_state_before_final_answer() {
     let root = tempfile::tempdir().expect("workspace");
     let provider = ScriptedProvider::new([completion("All done.", vec![])]);
+    let _guard = test_guard(root.path());
     let agent = Agent::new(
         Arc::new(provider),
-        root.path(),
+        _guard.guard.clone(),
         AgentConfig {
             model: "test-model".to_owned(),
             max_steps: 2,
@@ -363,7 +373,7 @@ async fn verified_run_checks_real_file_and_command_state_before_final_answer() {
     assert!(result.verifications[0].passed);
     assert!(result.verifications[1].passed);
     assert!(!result.verifications[2].passed);
-    assert!(result.answer.contains("Verification failed"));
+    assert!(result.answer.contains("State check failed"));
     assert!(result.answer.contains("missing.txt"));
 }
 
@@ -407,9 +417,10 @@ async fn proof_creates_two_real_files_and_runs_their_test_script() {
             vec![],
         ),
     ]);
+    let _guard = test_guard(root.path());
     let agent = Agent::new(
         Arc::new(provider),
-        root.path(),
+        _guard.guard.clone(),
         AgentConfig {
             model: "test-model".to_owned(),
             max_steps: 6,
@@ -437,13 +448,57 @@ async fn proof_creates_two_real_files_and_runs_their_test_script() {
     assert_eq!(result.tool_calls, 4);
 }
 
+#[tokio::test]
+async fn automatic_verification_reports_removed_written_file_before_done() {
+    let root = tempfile::tempdir().expect("workspace");
+    let provider = ScriptedProvider::new([
+        completion(
+            "",
+            vec![call(
+                "write",
+                serde_json::json!({"path":"temporary.txt","content":"created"}),
+            )],
+        ),
+        completion(
+            "",
+            vec![call(
+                "shell",
+                serde_json::json!({"command":"rm temporary.txt"}),
+            )],
+        ),
+        completion("Done.", vec![]),
+    ]);
+    let _guard = test_guard(root.path());
+    let agent = Agent::new(
+        Arc::new(provider),
+        _guard.guard.clone(),
+        AgentConfig {
+            model: "test-model".to_owned(),
+            max_steps: 5,
+            repeated_failure_limit: 2,
+            max_context_tokens: 10_000,
+        },
+    )
+    .expect("agent");
+
+    let result = agent
+        .run_with_context(vec![Message::text(Role::User, "Create temporary.txt")])
+        .await
+        .expect("run");
+    assert_eq!(result.verifications.len(), 1);
+    assert!(!result.verifications[0].passed);
+    assert!(result.answer.contains("State check failed"));
+    assert!(result.answer.contains("temporary.txt"));
+}
+
 #[test]
 fn config_rejects_zero_step_or_repeat_limits() {
     let root = tempfile::tempdir().expect("workspace");
     let provider = ScriptedProvider::new([]);
+    let _guard = test_guard(root.path());
     let error = Agent::new(
         Arc::new(provider),
-        root.path(),
+        _guard.guard.clone(),
         AgentConfig {
             model: "test-model".to_owned(),
             max_steps: 0,
@@ -456,9 +511,10 @@ fn config_rejects_zero_step_or_repeat_limits() {
     assert!(matches!(error, AgentError::InvalidConfig { .. }));
 
     let provider = ScriptedProvider::new([]);
+    let _guard = test_guard(root.path());
     let error = Agent::new(
         Arc::new(provider),
-        root.path(),
+        _guard.guard.clone(),
         AgentConfig {
             model: "test-model".to_owned(),
             max_steps: 1,

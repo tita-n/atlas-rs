@@ -2,7 +2,7 @@ use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 use atlas_cli::{Client, ClientError};
-use atlas_core::config::{Config, ProviderConfig, ProviderKind};
+use atlas_core::config::{Config, FallbackProviderConfig, ProviderConfig, ProviderKind};
 use atlas_core::paths::{AtlasPaths, XdgEnv};
 use atlas_core::protocol::{MemoryRequest, MemoryResult, StatusInfo};
 use atlas_guard::autonomy::AutonomyLevel;
@@ -30,6 +30,9 @@ enum Command {
     Ask {
         /// User message for this turn
         message: String,
+        /// Categories approved once for this ask when autonomy is scoped
+        #[arg(long, value_delimiter = ',')]
+        task_scope: Vec<String>,
     },
     /// Show the Atlas daemon status
     Status,
@@ -41,6 +44,21 @@ enum Command {
         /// Custom provider base URL
         #[arg(long)]
         base_url: Option<String>,
+        /// Model identifier (also used for models.dev context lookup)
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional fallback provider preset
+        #[arg(long, value_enum)]
+        fallback_provider: Option<ProviderChoice>,
+        /// Optional fallback provider API key
+        #[arg(long)]
+        fallback_api_key: Option<String>,
+        /// Optional fallback provider base URL
+        #[arg(long)]
+        fallback_base_url: Option<String>,
+        /// Optional fallback model identifier
+        #[arg(long)]
+        fallback_model: Option<String>,
     },
     /// View or change how often Atlas asks for approval
     Autonomy {
@@ -196,8 +214,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let paths = AtlasPaths::resolve(&XdgEnv::from_env())?;
     match cli.command {
-        Command::Setup { provider, base_url } => {
-            run_setup(&paths, provider, base_url)?;
+        Command::Setup {
+            provider,
+            base_url,
+            model,
+            fallback_provider,
+            fallback_api_key,
+            fallback_base_url,
+            fallback_model,
+        } => {
+            run_setup(
+                &paths,
+                provider,
+                base_url,
+                model,
+                FallbackSetupOptions {
+                    provider: fallback_provider,
+                    api_key: fallback_api_key,
+                    base_url: fallback_base_url,
+                    model: fallback_model,
+                },
+            )?;
         }
         Command::Autonomy { command } => {
             run_autonomy(&paths, command)?;
@@ -223,7 +260,15 @@ fn run_setup(
     paths: &AtlasPaths,
     provider: Option<ProviderChoice>,
     base_url: Option<String>,
+    model: Option<String>,
+    fallback_options: FallbackSetupOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let FallbackSetupOptions {
+        provider: fallback_provider,
+        api_key: fallback_api_key,
+        base_url: fallback_base_url,
+        model: fallback_model,
+    } = fallback_options;
     paths.ensure_private_dirs()?;
     let mut config = Config::load(&paths.config_file())?;
     let api_key = read_api_key()?.trim().to_owned();
@@ -233,10 +278,41 @@ fn run_setup(
     let kind = provider
         .map(ProviderKind::from)
         .unwrap_or_else(|| infer_provider(&api_key));
+    let fallback = if fallback_provider.is_some()
+        || fallback_api_key.is_some()
+        || fallback_base_url.is_some()
+        || fallback_model.is_some()
+    {
+        let key = fallback_api_key
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .ok_or("--fallback-api-key is required when configuring a fallback")?;
+        let fallback_kind = fallback_provider
+            .map(ProviderKind::from)
+            .unwrap_or_else(|| infer_provider(&key));
+        Some(FallbackProviderConfig {
+            kind: fallback_kind,
+            api_key: key,
+            base_url: fallback_base_url
+                .map(|url| url.trim().to_owned())
+                .filter(|url| !url.is_empty()),
+            model: fallback_model
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty()),
+        })
+    } else {
+        None
+    };
     config.provider = Some(ProviderConfig {
         kind,
         api_key,
-        base_url: base_url.map(|url| url.trim().to_owned()),
+        base_url: base_url
+            .map(|url| url.trim().to_owned())
+            .filter(|url| !url.is_empty()),
+        model: model
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()),
+        fallback,
     });
     config.save(&paths.config_file())?;
     println!("provider: {}", kind.as_str());
@@ -343,14 +419,40 @@ fn run_sudo_password(command: SudoPasswordCommand) -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+struct FallbackSetupOptions {
+    provider: Option<ProviderChoice>,
+    api_key: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+}
+
 async fn run_command(
     command: Command,
     paths: &AtlasPaths,
     config: &Config,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match command {
-        Command::Setup { provider, base_url } => {
-            run_setup(paths, provider, base_url)?;
+        Command::Setup {
+            provider,
+            base_url,
+            model,
+            fallback_provider,
+            fallback_api_key,
+            fallback_base_url,
+            fallback_model,
+        } => {
+            run_setup(
+                paths,
+                provider,
+                base_url,
+                model,
+                FallbackSetupOptions {
+                    provider: fallback_provider,
+                    api_key: fallback_api_key,
+                    base_url: fallback_base_url,
+                    model: fallback_model,
+                },
+            )?;
             return Ok(());
         }
         Command::Autonomy { .. } | Command::SudoPassword { .. } | Command::Personality { .. } => {
@@ -362,9 +464,17 @@ async fn run_command(
             client.ping().await?;
             println!("pong");
         }
-        Command::Ask { message } => {
+        Command::Ask {
+            message,
+            task_scope,
+        } => {
             let mut client = connect(paths, config).await?;
-            let result = client.ask(&message).await?;
+            let scope = if task_scope.is_empty() {
+                None
+            } else {
+                Some(task_scope)
+            };
+            let result = client.ask_with_scope(&message, scope).await?;
             println!("{}", result.answer);
             println!(
                 "stored: facts={} corrections={}",

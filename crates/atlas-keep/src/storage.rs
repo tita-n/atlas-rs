@@ -23,8 +23,8 @@ const KEY_CHECK_FILE: &str = "master-key-check.akc";
 pub enum StoreError {
     #[error("vault store I/O failed: {0}")]
     Io(#[from] io::Error),
-    #[error("vault store directory must be a real 0700 directory")]
-    UnsafeDirectory,
+    #[error("vault store directory {path} is unsafe: {reason}")]
+    UnsafeDirectory { path: PathBuf, reason: String },
     #[error("vault store file must be a regular 0600 file")]
     UnsafeFile,
     #[error("record identifier must contain 1-64 ASCII letters, digits, '-' or '_'")]
@@ -52,11 +52,11 @@ impl VaultStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self, StoreError> {
         let root = root.as_ref();
         match fs::symlink_metadata(root) {
-            Ok(metadata) => validate_private_directory(&metadata)?,
+            Ok(metadata) => validate_private_directory(root, &metadata)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 fs::DirBuilder::new().mode(0o700).create(root)?;
                 let metadata = fs::symlink_metadata(root)?;
-                validate_private_directory(&metadata)?;
+                validate_private_directory(root, &metadata)?;
             }
             Err(error) => return Err(StoreError::Io(error)),
         }
@@ -71,10 +71,13 @@ impl VaultStore {
                 continue;
             }
             let Some(name) = name.to_str() else {
-                return Err(StoreError::UnsafeDirectory);
+                return Err(unsafe_directory(root, "contains a non-UTF-8 entry"));
             };
             if !name.starts_with(STAGING_PREFIX) {
-                return Err(StoreError::UnsafeDirectory);
+                return Err(unsafe_directory(
+                    root,
+                    format!("contains unexpected entry {name:?}"),
+                ));
             }
             remove_stale_staging(&root.join(name))?;
         }
@@ -83,7 +86,7 @@ impl VaultStore {
             fs::DirBuilder::new().mode(0o700).create(&data)?;
         }
         let metadata = fs::symlink_metadata(&data)?;
-        validate_private_directory(&metadata)?;
+        validate_private_directory(&data, &metadata)?;
         Ok(Self {
             root: root.to_path_buf(),
             data,
@@ -94,9 +97,12 @@ impl VaultStore {
     /// inside this vault root. Used only by transactional rotation.
     pub(crate) fn open_staging(&self, staging: &Path) -> Result<Self, StoreError> {
         let metadata = fs::symlink_metadata(staging)?;
-        validate_private_directory(&metadata)?;
+        validate_private_directory(staging, &metadata)?;
         if staging.parent() != Some(self.root.as_path()) {
-            return Err(StoreError::UnsafeDirectory);
+            return Err(unsafe_directory(
+                staging,
+                "staging directory is outside the vault root",
+            ));
         }
         Ok(Self {
             root: self.root.clone(),
@@ -284,19 +290,38 @@ impl VaultStore {
     }
 }
 
-fn validate_private_directory(metadata: &fs::Metadata) -> Result<(), StoreError> {
-    if !metadata.file_type().is_dir()
-        || metadata.permissions().mode() & 0o077 != 0
-        || metadata.uid() != geteuid().as_raw()
-    {
-        return Err(StoreError::UnsafeDirectory);
+fn validate_private_directory(path: &Path, metadata: &fs::Metadata) -> Result<(), StoreError> {
+    if !metadata.file_type().is_dir() {
+        return Err(unsafe_directory(path, "not a real directory"));
+    }
+    let mode = metadata.permissions().mode() & 0o7777;
+    if mode & 0o077 != 0 {
+        return Err(unsafe_directory(
+            path,
+            format!("permissions {mode:04o} allow group or other access"),
+        ));
+    }
+    let uid = metadata.uid();
+    let expected_uid = geteuid().as_raw();
+    if uid != expected_uid {
+        return Err(unsafe_directory(
+            path,
+            format!("owned by uid {uid}, expected uid {expected_uid}"),
+        ));
     }
     Ok(())
 }
 
+fn unsafe_directory(path: &Path, reason: impl Into<String>) -> StoreError {
+    StoreError::UnsafeDirectory {
+        path: path.to_path_buf(),
+        reason: reason.into(),
+    }
+}
+
 fn remove_stale_staging(path: &Path) -> Result<(), StoreError> {
     let metadata = fs::symlink_metadata(path)?;
-    validate_private_directory(&metadata)?;
+    validate_private_directory(path, &metadata)?;
     fs::remove_dir_all(path)?;
     Ok(())
 }

@@ -11,6 +11,8 @@ workspace = true
 
 [dependencies]
 atlas-broker = { path = "../atlas-broker" }
+atlas-core = { path = "../atlas-core" }
+atlas-guard = { path = "../atlas-guard" }
 atlas-sandbox = { path = "../atlas-sandbox" }
 serde_json.workspace = true
 thiserror.workspace = true

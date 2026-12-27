@@ -18,6 +18,7 @@ thiserror.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+atlas-core = { path = "../atlas-core" }
 atlas-memory = { path = "../atlas-memory" }
 tempfile.workspace = true
 tokio.workspace = true

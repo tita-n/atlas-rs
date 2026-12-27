@@ -108,6 +108,7 @@ async fn serves_protocol_status_and_clean_shutdown() {
         method: Method::Ping,
         message: None,
         memory: None,
+        task_scope: None,
     };
     let error = request(&mut client, &future_version).await;
     assert_eq!(error.id, 4);

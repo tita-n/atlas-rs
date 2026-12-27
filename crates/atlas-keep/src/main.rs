@@ -1,14 +1,15 @@
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use atlas_keep::{
-    harden_before_start, run_daemon, systemd_credential_directory, DaemonConfig, DaemonError,
-    KeepDaemon, KeepPaths, TerminalPrompt,
+    harden_before_start, install_recovery_passphrase, run_daemon, systemd_credential_directory,
+    verify_recovery_passphrase, DaemonConfig, DaemonError, KeepDaemon, KeepPaths, MasterKey,
+    SecretPrompt, TerminalPrompt,
 };
-use nix::unistd::geteuid;
+use nix::unistd::{geteuid, initgroups, setgid, setuid, User};
 
 fn main() -> ExitCode {
     match run() {
@@ -21,6 +22,10 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if args.first().and_then(|arg| arg.to_str()) == Some("recovery") {
+        return run_recovery(&args[1..], &TerminalPrompt);
+    }
     let config = parse_args()?;
     harden_before_start()?;
     let daemon = Arc::new(KeepDaemon::open(
@@ -125,4 +130,125 @@ fn validate_daemon_config(config: &DaemonConfig) -> Result<(), DaemonError> {
     Ok(())
 }
 
-const USAGE: &str = "usage: atlas-keepd serve --state-dir DIR --runtime-dir DIR --owner NAME [--idle-lock-secs N] [--credential-dir DIR] [--allowed-agent-uid UID] [--initialize]";
+struct RecoveryOptions {
+    owner: String,
+    state_dir: PathBuf,
+    credential_dir: Option<OsString>,
+    drop_to: Option<String>,
+}
+
+fn run_recovery(
+    args: &[OsString],
+    prompt: &impl SecretPrompt,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(action) = args.first().and_then(|arg| arg.to_str()) else {
+        return Err(RECOVERY_USAGE.into());
+    };
+    if matches!(action, "-h" | "--help") {
+        println!("{RECOVERY_USAGE}");
+        return Ok(());
+    }
+    let setup = match action {
+        "setup" => true,
+        "verify" => false,
+        _ => return Err(RECOVERY_USAGE.into()),
+    };
+    let mut owner = std::env::var("ATLAS_KEEP_OWNER").ok();
+    let mut state_dir = PathBuf::from("/var/lib/atlas-keep");
+    let mut credential_dir = systemd_credential_directory();
+    let mut drop_to = None;
+    let mut iter = args.iter().skip(1);
+    while let Some(flag) = iter.next() {
+        let flag = flag
+            .to_str()
+            .ok_or_else(|| format!("invalid option encoding\n{RECOVERY_USAGE}"))?;
+        let mut value = |flag: &str| -> Result<String, Box<dyn std::error::Error>> {
+            let raw = iter
+                .next()
+                .ok_or_else(|| format!("{flag} requires a value"))?;
+            Ok(raw
+                .to_str()
+                .ok_or_else(|| format!("{flag} must be valid UTF-8"))?
+                .to_owned())
+        };
+        match flag {
+            "--owner" => owner = Some(value(flag)?),
+            "--state-dir" => state_dir = PathBuf::from(value(flag)?),
+            "--credential-dir" => credential_dir = Some(OsString::from(value(flag)?)),
+            "--drop-to" => drop_to = Some(value(flag)?),
+            other => {
+                return Err(format!("unknown recovery option: {other}\n{RECOVERY_USAGE}").into())
+            }
+        }
+    }
+    let options = RecoveryOptions {
+        owner: owner.ok_or("--owner or ATLAS_KEEP_OWNER is required")?,
+        state_dir,
+        credential_dir,
+        drop_to,
+    };
+    let paths = KeepPaths::new(options.state_dir.clone())?;
+    let vault_root = paths.vault_root();
+    if setup {
+        let master_key = MasterKey::load_systemd_credential(options.credential_dir.as_deref())?;
+        let first = prompt.read_secret("New Keep recovery passphrase")?;
+        let second = prompt.read_secret("Confirm Keep recovery passphrase")?;
+        if first.as_slice() != second.as_slice() {
+            return Err("recovery passphrases do not match".into());
+        }
+        drop_privileges(options.drop_to.as_deref())?;
+        install_recovery_passphrase(
+            &vault_root,
+            &options.owner,
+            master_key,
+            &first,
+            Instant::now(),
+        )?;
+        verify_recovery_passphrase(&vault_root, &options.owner, &first, Instant::now())?;
+        println!(
+            "Keep recovery passphrase installed and verified for owner {}.",
+            options.owner
+        );
+    } else {
+        let passphrase = prompt.read_secret("Keep recovery passphrase")?;
+        drop_privileges(options.drop_to.as_deref())?;
+        verify_recovery_passphrase(&vault_root, &options.owner, &passphrase, Instant::now())?;
+        println!(
+            "Keep recovery passphrase verified for owner {}.",
+            options.owner
+        );
+    }
+    Ok(())
+}
+
+fn drop_privileges(target: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(target) = target else {
+        return Ok(());
+    };
+    let euid = geteuid();
+    if euid.as_raw() == 0 {
+        let user = User::from_name(target)?
+            .ok_or_else(|| format!("--drop-to user {target} does not exist"))?;
+        let c_name = CString::new(target)?;
+        initgroups(&c_name, user.gid)?;
+        setgid(user.gid)?;
+        setuid(user.uid)?;
+        if geteuid().as_raw() == 0 {
+            return Err("refusing to continue: privilege drop did not take effect".into());
+        }
+        Ok(())
+    } else {
+        let current =
+            User::from_uid(euid)?.ok_or("could not resolve the current user for --drop-to")?;
+        if current.name != target {
+            return Err(
+                format!("--drop-to {target} requires running as root or as {target}").into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+const RECOVERY_USAGE: &str = "usage: atlas-keepd recovery setup --owner NAME [--state-dir DIR] [--credential-dir DIR] [--drop-to USER]\n       atlas-keepd recovery verify --owner NAME [--state-dir DIR] [--drop-to USER]";
+
+const USAGE: &str = "usage: atlas-keepd serve --state-dir DIR --runtime-dir DIR --owner NAME [--idle-lock-secs N] [--credential-dir DIR] [--allowed-agent-uid UID] [--initialize]\n       atlas-keepd recovery setup|verify --owner NAME [--state-dir DIR] [--credential-dir DIR] [--drop-to USER]";

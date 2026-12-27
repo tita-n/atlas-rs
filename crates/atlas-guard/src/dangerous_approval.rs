@@ -216,7 +216,7 @@ impl DangerousApproval {
                 "Dangerous action: {}\n\
                  This is a plain-language explanation of what will happen:\n{}\n\
                  To approve, say your safe word so Atlas can check your verified voice. \
-                 Voice alone is never proof. If voice verification is unavailable, \
+                 Voice alone is never proof. If your voice cannot be checked, \
                  type your password as a fallback.",
                 self.action, self.explanation
             ),

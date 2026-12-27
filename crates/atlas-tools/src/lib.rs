@@ -13,6 +13,9 @@ use atlas_broker::{BrokerAction, BrokerClient, BrokerRequest, GrantScope};
 use atlas_sandbox::{BoundedOutput, ReadOnlyCommand, SandboxCommand, SandboxSpec, SandboxStart};
 use thiserror::Error;
 
+pub mod guard;
+pub use guard::{ToolGuard, ToolGuardConfig, ToolGuardError};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolRequest {
     Shell {
@@ -114,6 +117,10 @@ pub enum ToolError {
     },
     #[error("broker is unavailable or rejected the request: {0}")]
     Broker(String),
+    #[error("guard blocked {action}: {explanation}")]
+    BlockedByGuard { action: String, explanation: String },
+    #[error("guard audit failed: {0}")]
+    GuardAudit(String),
 }
 
 pub struct ToolExecutor {
@@ -165,7 +172,30 @@ impl ToolExecutor {
         self.sandbox.is_contained()
     }
 
-    pub fn execute(&self, request: ToolRequest) -> Result<ToolOutput, ToolError> {
+    /// The only tool execution entry point. Every call goes through the
+    /// guard before any process, filesystem, or broker effect is attempted.
+    pub fn execute(
+        &self,
+        request: ToolRequest,
+        guard: &mut ToolGuard,
+    ) -> Result<ToolOutput, ToolError> {
+        let decision = guard.check(&request);
+        let mut result = if decision.allowed() {
+            self.execute_raw(request.clone())
+        } else {
+            Err(ToolError::BlockedByGuard {
+                action: decision.action.clone(),
+                explanation: decision.explanation().to_owned(),
+            })
+        };
+        if let Ok(output) = result {
+            result = Ok(guard.wrap_outside_content(&request, output));
+        }
+        guard.record(&decision, &result)?;
+        result
+    }
+
+    fn execute_raw(&self, request: ToolRequest) -> Result<ToolOutput, ToolError> {
         let started = Instant::now();
         let mut output = match request {
             ToolRequest::Shell { command } => self.shell(&command),

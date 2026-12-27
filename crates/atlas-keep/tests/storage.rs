@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 
 use atlas_keep::{
     decrypt, encrypt, open_recovery_key, seal_recovery_key, BackupEntry, StoreError, VaultBackup,
@@ -75,19 +75,51 @@ fn private_store_rejects_unsafe_directories_files_and_record_ids() {
     let broad = temp.path().join("broad");
     fs::create_dir(&broad).expect("directory");
     fs::set_permissions(&broad, fs::Permissions::from_mode(0o755)).expect("broad mode");
-    assert!(matches!(
-        VaultStore::open(&broad),
-        Err(StoreError::UnsafeDirectory)
-    ));
+    let error = VaultStore::open(&broad)
+        .err()
+        .expect("broad directory must fail");
+    let message = error.to_string();
+    assert!(matches!(error, StoreError::UnsafeDirectory { .. }));
+    assert!(message.contains(&broad.display().to_string()));
+    assert!(
+        message.contains("permissions 0755"),
+        "unexpected error: {message}"
+    );
 
     let outside = temp.path().join("outside");
     fs::create_dir(&outside).expect("outside directory");
     let linked_root = temp.path().join("linked-root");
     symlink(&outside, &linked_root).expect("symlink root");
-    assert!(matches!(
-        VaultStore::open(&linked_root),
-        Err(StoreError::UnsafeDirectory)
-    ));
+    let error = VaultStore::open(&linked_root)
+        .err()
+        .expect("symlink root must fail");
+    let message = error.to_string();
+    assert!(matches!(error, StoreError::UnsafeDirectory { .. }));
+    assert!(message.contains(&linked_root.display().to_string()));
+    assert!(
+        message.contains("not a real directory"),
+        "unexpected error: {message}"
+    );
+
+    let state_like = temp.path().join("state-like");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state_like)
+        .expect("state-like dir");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(state_like.join("vault"))
+        .expect("nested vault dir");
+    let error = VaultStore::open(&state_like)
+        .err()
+        .expect("state directory is not a vault root");
+    let message = error.to_string();
+    assert!(matches!(error, StoreError::UnsafeDirectory { .. }));
+    assert!(message.contains(&state_like.display().to_string()));
+    assert!(
+        message.contains("unexpected entry \"vault\""),
+        "unexpected error: {message}"
+    );
 
     let safe_root = temp.path().join("safe");
     let store = VaultStore::open(&safe_root).expect("private store");

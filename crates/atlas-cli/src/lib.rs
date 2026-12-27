@@ -61,8 +61,19 @@ impl Client {
     }
 
     pub async fn ask(&mut self, message: &str) -> Result<AnswerResult, ClientError> {
+        self.ask_with_scope(message, None).await
+    }
+
+    pub async fn ask_with_scope(
+        &mut self,
+        message: &str,
+        task_scope: Option<Vec<String>>,
+    ) -> Result<AnswerResult, ClientError> {
         let id = self.next_id();
-        match self.send_request(&Request::ask(id, message)).await? {
+        match self
+            .send_request(&Request::ask_with_scope(id, message, task_scope))
+            .await?
+        {
             ResponseResult::Answer(result) => Ok(result),
             other => Err(ClientError::UnexpectedResult {
                 expected: "answer",
