@@ -150,6 +150,8 @@ until that check is actually performed.
 - [x] `KEEP-06` Payments require fresh approval at every autonomy level, show merchant/domain/amount/card, request CVV each time without storing it, enforce limits, and provide a stop switch.
 - [x] `KEEP-07` Prove in a throwaway VM using unique fake-secret markers against injection, lookalike domains, hostile frames/shadow DOM, redirects, echo/encoding/splitting, script/cookie/screenshot/clipboard/shell/socket access, crash ambiguity, wrong keys, and forged requests; scan every model request and persistence/output surface for markers.
 
+Installed-service Keep recovery proof (2026-12-27, owner-run on this host, recorded in `docs/PROGRESS.md`): `recovery setup` printed `Keep recovery passphrase installed and verified for owner titan.` and `recovery verify` printed `Keep recovery passphrase verified for owner titan.` after `systemctl is-active atlas-keep.service` reported `active`. The recovery-path fix is proven on the installed service.
+
 ## Phase 9: Ship
 
 - [ ] `P9-01` Monthly spending cap and warnings.
