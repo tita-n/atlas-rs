@@ -23,14 +23,14 @@ def main() -> int:
         print("usage: pty_prompt.py INPUT_FILE COMMAND [ARGS...]", file=sys.stderr)
         return 2
     with open(sys.argv[1], "rb") as handle:
-        pending = handle.read()
+        pending = handle.read().splitlines()
     command = sys.argv[2:]
     pid, fd = pty.fork()
     if pid == 0:
         os.execvp(command[0], command)
 
     output = bytearray()
-    sent = False
+    sent = 0
     while True:
         ready, _, _ = select.select([fd], [], [], 0.2)
         if ready:
@@ -41,9 +41,10 @@ def main() -> int:
             if not chunk:
                 break
             relay(fd, output, chunk)
-            if not sent and b"passphrase" in output:
-                os.write(fd, pending)
-                sent = True
+            prompts = output.count(b"passphrase")
+            if prompts > sent and sent < len(pending):
+                os.write(fd, pending[sent] + b"\n")
+                sent += 1
         done, status = os.waitpid(pid, os.WNOHANG)
         if done == pid:
             while True:

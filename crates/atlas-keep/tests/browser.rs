@@ -171,6 +171,27 @@ fn browser_fixture() -> (TempDir, TempDir, ChromeBrowser) {
     launch(true)
 }
 
+#[test]
+fn long_profile_parent_launches_with_short_alias() {
+    let root = TempDir::new().expect("root");
+    let deep = root
+        .path()
+        .join("long-tmp-dir")
+        .join("another-segment")
+        .join("third-segment");
+    fs::create_dir_all(&deep).expect("deep profile parent");
+    fs::set_permissions(&deep, fs::Permissions::from_mode(0o700))
+        .expect("deep profile parent mode");
+    let browser = ChromeBrowser::launch(
+        &deep,
+        BrowserPolicy {
+            allow_loopback: true,
+        },
+    )
+    .expect("launch chrome with long profile path");
+    drop(browser);
+}
+
 fn login_html() -> &'static str {
     r#"<!doctype html><html><body>
     <form action="/submitted" method="get">

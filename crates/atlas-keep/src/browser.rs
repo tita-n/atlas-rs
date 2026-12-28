@@ -224,8 +224,13 @@ struct FrameInfo {
     security_origin: String,
 }
 
+const CHROME_PROFILE_ALIAS_DIR: &str = "/tmp";
+const CHROME_SINGLETON_PATH_MAX: usize = 107;
+const CHROME_SINGLETON_SUFFIX_RESERVE: usize = 48;
+
 struct ProfileDir {
     path: PathBuf,
+    alias: Option<PathBuf>,
 }
 
 impl ProfileDir {
@@ -252,12 +257,57 @@ impl ProfileDir {
             .map_err(|_| BrowserError::UnsafeProfile)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
             .map_err(|_| BrowserError::UnsafeProfile)?;
-        Ok(Self { path })
+        // Chrome's Linux process singleton uses a Unix socket under
+        // --user-data-dir. When the real profile path is too long for that
+        // socket, expose the private profile through a random short symlink
+        // under /tmp. The target stays 0700 in its original parent.
+        let alias = if path.as_os_str().as_encoded_bytes().len() + CHROME_SINGLETON_SUFFIX_RESERVE
+            > CHROME_SINGLETON_PATH_MAX
+        {
+            match Self::short_alias(&path) {
+                Ok(alias) => Some(alias),
+                Err(error) => {
+                    let _ = fs::remove_dir_all(&path);
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Self { path, alias })
+    }
+
+    fn short_alias(path: &Path) -> Result<PathBuf, BrowserError> {
+        for _ in 0..8 {
+            let mut random = [0_u8; 16];
+            ring::rand::SystemRandom::new()
+                .fill(&mut random)
+                .map_err(|_| BrowserError::UnsafeProfile)?;
+            let suffix = random
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let candidate =
+                Path::new(CHROME_PROFILE_ALIAS_DIR).join(format!("atlas-keep-{suffix}"));
+            match std::os::unix::fs::symlink(path, &candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err(BrowserError::UnsafeProfile),
+            }
+        }
+        Err(BrowserError::UnsafeProfile)
+    }
+
+    fn chrome_path(&self) -> &Path {
+        self.alias.as_deref().unwrap_or(&self.path)
     }
 }
 
 impl Drop for ProfileDir {
     fn drop(&mut self) {
+        if let Some(alias) = &self.alias {
+            let _ = fs::remove_file(alias);
+        }
         let _ = fs::remove_dir_all(&self.path);
     }
 }
@@ -527,7 +577,7 @@ impl ChromeBrowser {
 
     pub fn launch(profile_parent: &Path, policy: BrowserPolicy) -> Result<Self, BrowserError> {
         let profile = ProfileDir::create(profile_parent)?;
-        let cdp = CdpClient::launch(&profile.path)?;
+        let cdp = CdpClient::launch(profile.chrome_path())?;
         Ok(Self {
             cdp,
             _profile: profile,
