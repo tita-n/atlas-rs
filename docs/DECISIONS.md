@@ -1338,3 +1338,36 @@ Verification: full workspace `cargo fmt --check`, `cargo clippy --all-targets
   checked path and the failed condition. The new active-service recovery CLI
   test runs `serve` first, then `recovery setup` and `recovery verify` with the
   install-command flags.
+
+## D061 — Keep VM proof, user guide, and long Chrome profile paths
+
+- The KEEP-07 VM proof uses a fresh disposable Fedora 45 cloud VM with OVMF
+  and a swtpm vTPM, user-mode networking, SSH port forwarding, and no host
+  root. `scripts/keep07-vm-guest.sh` refuses to run without the VM sentinel
+  `/etc/keep07-vm-sentinel`. The VM disk uses `cache=directsync`, so a forced
+  cleanup cannot lose recent qcow2 metadata; the proof still exercises a real
+  guest reboot and checks a new boot id, the TPM credential, recovery verify,
+  failover without the TPM credential, and a service restart.
+- Chrome headless on Linux creates a process-singleton Unix socket under
+  `--user-data-dir`. When the profile path is deep, the socket path exceeds
+  the Unix limit and Chrome exits with `Socket path too long` before CDP
+  opens. `ProfileDir` keeps the real profile directory 0700 in the requested
+  parent; only when the path is too long for Chrome's socket does it add a
+  random `/tmp/atlas-keep-<hex>` symlink, pass that short path to Chrome, and
+  remove the symlink on drop. The profile permission and ownership checks are
+  unchanged. `long_profile_parent_launches_with_short_alias` covers a deep
+  parent path.
+- The VM marker sweep reads markers from stdin, never from argv. Passing
+  markers to `sudo` made sudo record them in audit/journal logs, so the sweep
+  found its own arguments. Long markers are searched as plain, base64 and hex
+  forms; the four-digit CVV is searched only as a standalone UTF-8 token.
+- `docs/KEEP.md` is the user guide for what Keep protects and cannot protect,
+  the installed layout, encrypted backup, same-TPM restore, no-TPM recovery
+  through the masked prompt, and recovery limits (including that a new
+  TPM-sealed credential is not written automatically after recovery). The
+  guide links the documented commands to the installed paths and does not
+  claim protections that the VM proof or tests did not exercise.
+- VM proof evidence is recorded in `docs/PROGRESS.md`: exit 0,
+  `KEEP07_VM_PROOF_PASS`, 16 attacks and 9 markers with 0 marker hits, file
+  sweeps with 0 hits after attack, reboot and failover, and the host bubblewrap
+  KEEP-07 proof still passes.

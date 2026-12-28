@@ -152,6 +152,8 @@ until that check is actually performed.
 
 Installed-service Keep recovery proof (2026-12-27, owner-run on this host, recorded in `docs/PROGRESS.md`): `recovery setup` printed `Keep recovery passphrase installed and verified for owner titan.` and `recovery verify` printed `Keep recovery passphrase verified for owner titan.` after `systemctl is-active atlas-keep.service` reported `active`. The recovery-path fix is proven on the installed service.
 
+Disposable VM Keep proof (2026-12-28, recorded in `docs/PROGRESS.md`): a fresh Fedora 45 cloud VM with OVMF and a swtpm vTPM ran the KEEP-07 adversarial test against the real installed layout (`atlas-keep` user, systemd service, vTPM-sealed master key, recovery passphrase), swept the VM filesystem, rebooted, verified the TPM credential and recovery passphrase, then proved recovery failover without the TPM credential and restarted the service. `./scripts/run-keep07-vm-proof.sh` printed `KEEP07_VM_PROOF_PASS` and exited 0 with 16 attacks, 9 markers, 0 marker hits, and zero sweep hits after attack, reboot, and failover. The user guide is `docs/KEEP.md`.
+
 ## Phase 9: Ship
 
 - [ ] `P9-01` Monthly spending cap and warnings.
