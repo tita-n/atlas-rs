@@ -1371,3 +1371,50 @@ Verification: full workspace `cargo fmt --check`, `cargo clippy --all-targets
   `KEEP07_VM_PROOF_PASS`, 16 attacks and 9 markers with 0 marker hits, file
   sweeps with 0 hits after attack, reboot and failover, and the host bubblewrap
   KEEP-07 proof still passes.
+
+## D062 — Phase 6 voice: wake model, turn detection, local STT, and speaker check
+
+- Wake word: no zero-shot keyword model is used. `atlas-voice` uses an
+  openWakeWord-style method: 16-bin log-mel frames over 16 kHz mono audio, a
+  64-frame sliding context (~665 ms), and a small 16-hidden-unit MLP trained by
+  `train_wake`. The phrase and threshold are stored in the model JSON and can
+  be overridden by `WakeDetector::new`. The trained model is
+  `crates/atlas-voice/models/hey-atlas.wake.json` with phrase "Hey Atlas" and
+  threshold 0.85, chosen after threshold evaluation showed 0.80 accepted
+  ordinary speech ("Hello, can I ask you something?") while 0.85 still woke all
+  four held-out positives and rejected all held-out negatives. The detector
+  needs two hits above threshold and has a 1.2 s cooldown.
+- Fixtures and training: `scripts/generate-voice-fixtures.sh` regenerates 54
+  WAVs with espeak-ng and ffmpeg (16 kHz mono PCM16). Held-out positives and
+  negatives are generated with different voices/rates/pitches from training.
+  This is a measurable fixture proof, not a field trial; the proof reports the
+  small negative-set duration with its false-wakes-per-hour figure. Real
+  voice and room audio still need owner confirmation and retraining on the
+  owner's recordings.
+- Turn detection: a pretrained Smart Turn model and its weights/runtime are
+  not available in this offline workspace, so `SmartTurn` implements the same
+  interface and behavior with a local, deterministic detector: ~700 ms base
+  silence, a 1.5 s thinking-pause allowance when the transcript ends with
+  continuation words, and a 30 s maximum turn. This is documented as a
+  Smart-Turn-style evaluation, not a claim to run Meta's model. The constants
+  were checked against the specified starting values.
+- Local STT: the local engine is a closed-vocabulary DTW matcher over log-mel
+  templates. It recognizes enrolled command templates and rejects unrelated
+  noise, but it cannot transcribe arbitrary speech. Open-vocabulary STT uses
+  the cloud OpenAI-compatible adapter (`CloudStt`). `CloudTts` is the matching
+  cloud speech engine; `EspeakTts` is the local engine. This limitation is
+  intentional for an offline proof and must be resolved before field use of
+  free-form local voice commands.
+- Speaker check: the profile combines active-frame log-mel spectral mean/std
+  with pitch, spectral centroid, and zero-crossing prosody so a different voice
+  cannot hide behind similar averaged spectra. The default enrolment threshold
+  is 0.45; owner corrections add a positive example, and negative corrections
+  add a negative example that must be beaten by a margin. Rejecting a
+  synthetic impostor at wake prevents listening from starting at all.
+- Pipeline details: a 600 ms post-wake guard ignores the wake phrase's audio
+  tail before listening starts. Barge-in checks only the last 500 ms of speech
+  and re-checks every 300 ms while speech continues, so background talk and a
+  cough are rejected without blocking a later owner "Atlas, stop". Ducking is
+  active during Listening and Speaking; Thinking and Speaking can occur in the
+  same block when the agent has an immediate first sentence, so the recorded
+  transitions are `[true, false]` for a normal turn.
