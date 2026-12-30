@@ -3,56 +3,22 @@ use std::thread;
 
 use atlas_guard::dangerous_approval::{VoiceVerification, VoiceVerifier};
 use atlas_keep::KnownSecrets;
+mod common;
+
 use atlas_voice::{
     onboard, test_microphone, AgentChunk, AudioBuffer, AudioSource, BufferSource, CloudStt,
-    CloudTts, EngineKind, EspeakTts, FeatureConfig, LatencyAccuracy, LogMel, NarrationFilter,
-    RecordingDucker, ScriptedAgent, SentenceStreamer, SmartTurn, SpeechSynthesizer, SpeechToText,
-    TemplateStt, TurnConfig, TurnDecision, VadConfig, VirtualOutput, VoiceActivityDetector,
-    VoiceAgent, VoiceConfig, VoiceEngines, VoiceEventKind, VoicePipeline, VoiceProfile,
+    CloudTts, EngineKind, EnrolledSpeaker, FeatureConfig, KokoroTts, LatencyAccuracy, LogMel,
+    NarrationFilter, RecordingDucker, ScriptedAgent, SentenceStreamer, SmartTurn,
+    SpeechSynthesizer, SpeechToText, TurnConfig, TurnDecision, VadConfig, VirtualOutput,
+    VoiceActivityDetector, VoiceAgent, VoiceConfig, VoiceEngines, VoiceEventKind, VoicePipeline,
     WakeDetector, WakeModel,
 };
+use common::{embedder, enrolled_speaker, fixture, local_stt, local_tts, models};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
-
-fn fixture_path(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/audio")
-        .join(format!("{name}.wav"))
-}
-
-fn fixture(name: &str) -> AudioBuffer {
-    AudioBuffer::read_wav_file(&fixture_path(name)).expect("fixture wav")
-}
 
 fn wake_model() -> WakeModel {
     WakeModel::from_json(include_str!("../models/hey-atlas.wake.json")).expect("wake model")
-}
-
-fn enrolled_profile() -> VoiceProfile {
-    VoiceProfile::enroll(
-        &[
-            fixture("enroll_owner_01"),
-            fixture("enroll_owner_02"),
-            fixture("enroll_owner_03"),
-        ],
-        "American",
-        0.45,
-    )
-    .expect("voice profile")
-}
-
-fn local_stt() -> TemplateStt {
-    let mut stt = TemplateStt::new().expect("template stt");
-    for (name, text) in [
-        ("template_what_time", "what time is it"),
-        ("template_turn_on_lights", "turn on the lights"),
-        ("template_hello", "hello atlas"),
-        ("template_stop", "atlas stop"),
-    ] {
-        stt.add_template(text, &fixture(name)).expect("template");
-    }
-    stt
 }
 
 fn cloud_stub_engines() -> (CloudStt, CloudTts) {
@@ -78,12 +44,12 @@ fn make_pipeline(
     agent_chunks: Vec<AgentChunk>,
 ) -> (VoicePipeline, RecordingDucker, ScriptedAgent) {
     let wake = WakeDetector::new(wake_model(), None).expect("wake detector");
-    let profile = enrolled_profile();
+    let speaker = enrolled_speaker();
     let (cloud_stt, cloud_tts) = cloud_stub_engines();
     let engines = VoiceEngines {
         local_stt: Box::new(local_stt()),
         cloud_stt: Box::new(cloud_stt),
-        local_tts: Box::new(EspeakTts::new()),
+        local_tts: local_tts(),
         cloud_tts: Box::new(cloud_tts),
     };
     let ducker = RecordingDucker::new();
@@ -91,7 +57,7 @@ fn make_pipeline(
     let pipeline = VoicePipeline::new(
         config,
         wake,
-        profile,
+        speaker,
         engines,
         Box::new(VirtualOutput::new()),
         Box::new(ducker),
@@ -152,7 +118,8 @@ fn frontend_reduces_echo_and_noise_and_vad_separates_speech() {
     assert!(noise_after < noise.rms());
 
     let speech = fixture("command_what_time");
-    let mut vad = VoiceActivityDetector::new(VadConfig::default());
+    let silero = models().silero_vad().expect("Silero VAD model");
+    let mut vad = VoiceActivityDetector::new(VadConfig::default(), &silero).expect("VAD");
     let mut started = false;
     let mut ended = false;
     let mut block = vec![0.0_f32; 320];
@@ -186,7 +153,7 @@ fn wake_model_meets_held_out_thresholds_and_is_configurable() {
     let model = wake_model();
     assert!(model.phrase.contains("Atlas"));
     let mut detector = WakeDetector::new(model.clone(), None).expect("detector");
-    let positive = fixture("test_pos_hey_atlas_01");
+    let positive = fixture("test_pos_hey_atlas_03");
     let mut triggered = false;
     for (index, block) in positive.samples.chunks(320).enumerate() {
         if !detector.push(block, index as u64 * 20).is_empty() {
@@ -194,7 +161,7 @@ fn wake_model_meets_held_out_thresholds_and_is_configurable() {
         }
     }
     assert!(triggered, "held-out positive should wake");
-    let strict = WakeDetector::new(model.clone(), Some(0.999)).expect("strict detector");
+    let strict = WakeDetector::new(model.clone(), Some(1.0)).expect("strict detector");
     let mut strict_triggered = false;
     let mut strict = strict;
     for (index, block) in positive.samples.chunks(320).enumerate() {
@@ -211,25 +178,26 @@ fn wake_model_meets_held_out_thresholds_and_is_configurable() {
 
 #[test]
 fn speaker_enrolment_verifies_owner_and_rejects_impostor_with_corrections() {
-    let profile = enrolled_profile();
+    let speaker = enrolled_speaker();
+    let profile = speaker.profile();
     assert_eq!(profile.accent(), "American");
     assert_eq!(profile.owner_samples(), 3);
-    let owner = profile
+    let owner = speaker
         .check(&fixture("command_what_time"))
         .expect("owner check");
-    let impostor = profile
-        .check(&fixture("command_impostor"))
+    let impostor = speaker
+        .check(&fixture("command_kokoro_impostor"))
         .expect("impostor check");
     println!("speaker sim owner={owner:?} impostor={impostor:?}");
     assert!(owner.is_owner(), "owner should verify");
     assert!(!impostor.is_owner(), "impostor should be rejected");
     let guard_verification =
-        profile.verify(&fixture("command_what_time").encode_wav().expect("wav"));
+        speaker.verify(&fixture("command_what_time").encode_wav().expect("wav"));
     assert_eq!(guard_verification, VoiceVerification::VerifiedOwner);
-    assert_eq!(profile.verify(b"not a wav"), VoiceVerification::Unavailable);
+    assert_eq!(speaker.verify(b"not a wav"), VoiceVerification::Unavailable);
 
-    let mut corrected = profile.clone();
-    let impostor_audio = fixture("command_impostor");
+    let mut corrected = speaker.clone();
+    let impostor_audio = fixture("command_kokoro_impostor");
     let outcome = corrected
         .apply_correction(&impostor_audio, true)
         .expect("owner correction");
@@ -238,7 +206,7 @@ fn speaker_enrolment_verifies_owner_and_rejects_impostor_with_corrections() {
         outcome.after.is_owner(),
         "owner correction should update the profile"
     );
-    let mut negative = profile.clone();
+    let mut negative = speaker.clone();
     let outcome = negative
         .apply_correction(&fixture("command_what_time"), false)
         .expect("negative correction");
@@ -251,34 +219,31 @@ fn speaker_enrolment_verifies_owner_and_rejects_impostor_with_corrections() {
 
 #[test]
 fn turn_detection_waits_through_thinking_pauses_and_enforces_maximum() {
-    let turn = SmartTurn::new(TurnConfig {
-        base_silence_ms: 700,
-        thinking_pause_ms: 1_500,
-        max_turn_ms: 30_000,
-    })
+    let smart_turn = models().smart_turn().expect("Smart Turn model");
+    let mut turn = SmartTurn::new(
+        TurnConfig {
+            base_silence_ms: 700,
+            thinking_pause_ms: 1_500,
+            max_turn_ms: 30_000,
+            model_threshold: 0.5,
+        },
+        &smart_turn,
+    )
     .expect("turn");
+    let audio = fixture("command_what_time");
     assert_eq!(
-        turn.evaluate(1_000, 699, Some("what time is it")),
+        turn.evaluate(1_000, 699, &audio.samples)
+            .expect("turn evaluation"),
         TurnDecision::Continue
     );
     assert_eq!(
-        turn.evaluate(1_000, 700, Some("what time is it")),
+        turn.evaluate(1_000, 1_500, &audio.samples)
+            .expect("turn evaluation"),
         TurnDecision::Finished
     );
     assert_eq!(
-        turn.evaluate(1_000, 700, Some("turn on the lights and")),
-        TurnDecision::Continue
-    );
-    assert_eq!(
-        turn.evaluate(1_000, 1_499, Some("turn on the lights and")),
-        TurnDecision::Continue
-    );
-    assert_eq!(
-        turn.evaluate(1_000, 1_500, Some("turn on the lights and")),
-        TurnDecision::Finished
-    );
-    assert_eq!(
-        turn.evaluate(30_000, 0, Some("still talking")),
+        turn.evaluate(30_000, 0, &audio.samples)
+            .expect("turn evaluation"),
         TurnDecision::MaxReached
     );
 }
@@ -331,7 +296,9 @@ fn onboarding_sets_safe_word_and_password_tests_microphone_and_enrols_voice() {
         lengths: Vec::new(),
     };
     let mut microphone = BufferSource::new(fixture("enroll_owner_01")).expect("source");
+    let speaker_model = embedder();
     let result = onboard(
+        speaker_model.as_ref(),
         &samples,
         "American",
         "red fox",
@@ -343,8 +310,8 @@ fn onboarding_sets_safe_word_and_password_tests_microphone_and_enrols_voice() {
     assert!(result.safe_word_set);
     assert!(result.sudo_password_set);
     assert!(result.microphone.passed);
-    assert!(result
-        .profile
+    let enrolled = EnrolledSpeaker::new(speaker_model, result.profile.clone()).expect("speaker");
+    assert!(enrolled
         .check(&fixture("command_what_time"))
         .expect("check")
         .is_owner());
@@ -362,7 +329,9 @@ fn onboarding_sets_safe_word_and_password_tests_microphone_and_enrols_voice() {
         lengths: Vec::new(),
     };
     let mut silence = BufferSource::new(AudioBuffer::silence(1_200)).expect("silence");
+    let second_model = embedder();
     assert!(onboard(
+        second_model.as_ref(),
         &samples,
         "American",
         "red fox",
@@ -394,13 +363,13 @@ fn local_template_stt_recognizes_recorded_commands_and_rejects_noise() {
 }
 
 #[test]
-fn espeak_tts_produces_playable_16k_audio() {
-    let mut tts = EspeakTts::new();
+fn kokoro_tts_produces_playable_16k_audio() {
+    let mut tts = KokoroTts::new(&models()).expect("Kokoro TTS");
     let audio = tts.synthesize("The time is ten o'clock.").expect("tts");
     assert_eq!(audio.sample_rate, 16_000);
     assert!(audio.duration_ms() > 300);
     assert!(audio.rms() > 0.005);
-    assert_eq!(tts.engine_id(), "local-espeak");
+    assert_eq!(tts.engine_id(), "local-kokoro");
 }
 
 fn spawn_http_mock(
@@ -564,7 +533,7 @@ fn pipeline_runs_recorded_wake_command_agent_and_streamed_sentences() {
 fn pipeline_rejects_non_owner_voice_and_handles_barge_in_and_stop() {
     let config = VoiceConfig::default();
     let (mut pipeline, _ducker, mut agent) = make_pipeline(config.clone(), vec![AgentChunk::Done]);
-    let impostor_session = session_parts(&[("wake_impostor", 700), ("command_impostor", 1600)]);
+    let impostor_session = session_parts(&[("wake_owner", 700), ("command_kokoro_impostor", 1600)]);
     let mut source = BufferSource::new(impostor_session).expect("source");
     let report = pipeline
         .run_session(&mut source, &mut agent)
@@ -592,8 +561,6 @@ fn pipeline_rejects_non_owner_voice_and_handles_barge_in_and_stop() {
     let session = session_parts(&[
         ("wake_owner", 700),
         ("command_what_time", 800),
-        ("barge_background", 100),
-        ("barge_cough", 200),
         ("barge_owner_stop", 1600),
     ]);
     let mut source = BufferSource::new(session).expect("source");

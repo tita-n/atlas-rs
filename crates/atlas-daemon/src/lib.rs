@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use atlas_agent::{Agent, AgentConfig};
-use atlas_core::config::{Config, ConfigError, ProviderConfig, ProviderKind};
+use atlas_core::config::{Config, ConfigError, ProviderConfig, ProviderKind, VoiceServiceConfig};
 use atlas_core::paths::{AtlasPaths, PathError};
 use atlas_core::protocol::{
     AnswerResult, ErrorCode, MemoryCorrection, MemoryFact, MemoryRequest, MemoryResult, Method,
@@ -27,6 +27,12 @@ use atlas_memory::{
     MessageRole,
 };
 use atlas_tools::{ToolGuard, ToolGuardConfig, ToolGuardError};
+use atlas_voice::{
+    AgentChunk, CloudStt, CloudTts, CommandAudioOutput, EnrolledSpeaker, KokoroTts,
+    MicrophoneSource, NoopDucker, VoiceAgent, VoiceConfig, VoiceEngines, VoiceEvent,
+    VoiceEventKind, VoiceModelPaths, VoicePipeline, VoiceProfile, WakeDetector, WakeModel,
+    WeSpeakerEmbedder, WhisperStt,
+};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{signal, SignalKind};
@@ -127,6 +133,7 @@ impl Daemon {
             guard: Arc::new(Mutex::new(guard)),
             ask_lock: tokio::sync::Mutex::new(()),
             database: tokio::sync::Mutex::new(database),
+            voice: config.voice.clone(),
         });
         state.set_state(AssistantState::Idle)?;
 
@@ -153,6 +160,21 @@ impl Daemon {
         let mut sigterm = signal(SignalKind::terminate()).map_err(DaemonError::Signal)?;
         let mut sigint = signal(SignalKind::interrupt()).map_err(DaemonError::Signal)?;
         let mut tasks: JoinSet<()> = JoinSet::new();
+
+        if state.voice.enabled {
+            let worker_state = Arc::clone(&state);
+            let voice_runtime = tokio::runtime::Handle::current();
+            match std::thread::Builder::new()
+                .name("atlas-voice".to_owned())
+                .spawn(move || {
+                    if let Err(error) = run_voice_worker(worker_state, voice_runtime.clone()) {
+                        tracing::error!(%error, "live voice worker stopped");
+                    }
+                }) {
+                Ok(_handle) => tracing::info!("live voice worker started"),
+                Err(error) => tracing::error!(%error, "could not start live voice worker"),
+            }
+        }
 
         loop {
             tokio::select! {
@@ -230,6 +252,7 @@ struct DaemonState {
     guard: Arc<Mutex<ToolGuard>>,
     ask_lock: tokio::sync::Mutex<()>,
     database: tokio::sync::Mutex<Database>,
+    voice: VoiceServiceConfig,
 }
 
 impl DaemonState {
@@ -887,6 +910,307 @@ async fn wait_for_shutdown(receiver: &mut watch::Receiver<bool>) {
 fn request_shutdown(sender: &watch::Sender<bool>) {
     if sender.send(true).is_err() {
         tracing::debug!("no active shutdown receivers");
+    }
+}
+
+fn resolve_live_target(config: &Option<String>, env_name: &str, default: &str) -> Option<String> {
+    if let Some(value) = config {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            return None;
+        }
+        return Some(trimmed.to_owned());
+    }
+    match std::env::var(env_name) {
+        Ok(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Err(_) => Some(default.to_owned()),
+    }
+}
+
+fn run_voice_worker(
+    state: Arc<DaemonState>,
+    runtime: tokio::runtime::Handle,
+) -> Result<(), String> {
+    let models = match &state.voice.models_dir {
+        Some(directory) => VoiceModelPaths::new(directory.clone()),
+        None => VoiceModelPaths::resolve(),
+    };
+    let profile_path = state
+        .voice
+        .profile_path
+        .clone()
+        .unwrap_or_else(|| state.paths.data_dir.join("voice").join("profile.json"));
+    let profile = VoiceProfile::load(&profile_path).map_err(|error| {
+        format!(
+            "could not load voice profile {}: {error}",
+            profile_path.display()
+        )
+    })?;
+    let embedder = std::sync::Arc::new(
+        WeSpeakerEmbedder::from_model(
+            &models
+                .speaker()
+                .map_err(|error| format!("speaker model: {error}"))?,
+        )
+        .map_err(|error| format!("speaker model: {error}"))?,
+    );
+    let speaker = EnrolledSpeaker::new(embedder, profile)
+        .map_err(|error| format!("speaker profile: {error}"))?;
+    let wake_model = WakeModel::load(
+        &models
+            .wake_model()
+            .map_err(|error| format!("wake model: {error}"))?,
+    )
+    .map_err(|error| format!("wake model: {error}"))?;
+    let wake =
+        WakeDetector::new(wake_model, None).map_err(|error| format!("wake detector: {error}"))?;
+    let local_stt = WhisperStt::new(&models).map_err(|error| format!("Whisper: {error}"))?;
+    let local_tts = KokoroTts::new(&models).map_err(|error| format!("Kokoro: {error}"))?;
+    let cloud_stt = CloudStt::new("http://127.0.0.1:9/stt", "not-configured", "whisper-1")
+        .map_err(|error| format!("cloud STT: {error}"))?;
+    let cloud_tts = CloudTts::new("http://127.0.0.1:9/tts", "not-configured", "tts-1", "alloy")
+        .map_err(|error| format!("cloud TTS: {error}"))?;
+    let engines = VoiceEngines {
+        local_stt: Box::new(local_stt),
+        cloud_stt: Box::new(cloud_stt),
+        local_tts: Box::new(local_tts),
+        cloud_tts: Box::new(cloud_tts),
+    };
+    let mic_target = resolve_live_target(
+        &state.voice.mic_target,
+        "ATLAS_VOICE_MIC_TARGET",
+        "atlas_voice.mic",
+    );
+    let speaker_target = resolve_live_target(
+        &state.voice.speaker_target,
+        "ATLAS_VOICE_SPK_TARGET",
+        "atlas_voice.speaker",
+    );
+    tracing::info!(
+        target: "atlas_voice",
+        mic = ?mic_target,
+        speaker = ?speaker_target,
+        profile = %profile_path.display(),
+        models = %models.root().display(),
+        "VOICE_WORKER_STARTED"
+    );
+    let raw_audio_dir = state.voice.raw_audio_dir.clone();
+    let config = VoiceConfig {
+        models_dir: models.root().to_path_buf(),
+        retain_raw_audio: raw_audio_dir.is_some(),
+        raw_audio_dir,
+        max_session_ms: 86_400_000,
+        duck_audio: false,
+        confirm_wake_with_stt: false,
+        ..VoiceConfig::default()
+    };
+    let output = CommandAudioOutput::with_target(speaker_target);
+    let mut pipeline = VoicePipeline::new(
+        config,
+        wake,
+        speaker,
+        engines,
+        Box::new(output),
+        Box::new(NoopDucker),
+        KnownSecrets::new(),
+    )
+    .map_err(|error| format!("voice pipeline: {error}"))?;
+    let mut source = MicrophoneSource::open_target(mic_target)
+        .map_err(|error| format!("live microphone: {error}"))?;
+    let mut agent = DaemonVoiceAgent::new(&state, runtime);
+    let log_text = std::env::var_os("ATLAS_VOICE_LOG_TRANSCRIPTS").is_some();
+    let mut observer = |event: &VoiceEvent| log_voice_event(event, log_text);
+    pipeline
+        .run_session_observed(&mut source, &mut agent, &mut observer)
+        .map_err(|error| format!("live voice session: {error}"))?;
+    Ok(())
+}
+
+fn log_voice_event(event: &VoiceEvent, log_text: bool) {
+    match &event.kind {
+        VoiceEventKind::Wake { score } => {
+            tracing::info!(target: "atlas_voice", kind = "wake", score, ms = event.at_ms, "VOICE_EVENT");
+        }
+        VoiceEventKind::WakeRejected => {
+            tracing::info!(target: "atlas_voice", kind = "wake_rejected", ms = event.at_ms, "VOICE_EVENT");
+        }
+        VoiceEventKind::SpeakerRejected => {
+            tracing::info!(target: "atlas_voice", kind = "speaker_rejected", ms = event.at_ms, "VOICE_EVENT");
+        }
+        VoiceEventKind::Transcript { text } => {
+            if log_text {
+                tracing::info!(target: "atlas_voice", kind = "transcript", text = %text, ms = event.at_ms, "VOICE_EVENT");
+            } else {
+                tracing::info!(target: "atlas_voice", kind = "transcript", chars = text.chars().count(), ms = event.at_ms, "VOICE_EVENT");
+            }
+        }
+        VoiceEventKind::BargeIn => {
+            tracing::info!(target: "atlas_voice", kind = "barge_in", ms = event.at_ms, "VOICE_EVENT");
+        }
+        VoiceEventKind::AgentCancelled => {
+            tracing::info!(target: "atlas_voice", kind = "agent_cancelled", ms = event.at_ms, "VOICE_EVENT");
+        }
+        VoiceEventKind::Stop => {
+            tracing::info!(target: "atlas_voice", kind = "stop", ms = event.at_ms, "VOICE_EVENT");
+        }
+        VoiceEventKind::SentenceSpoken { text } => {
+            if log_text {
+                tracing::info!(target: "atlas_voice", kind = "sentence_spoken", text = %text, ms = event.at_ms, "VOICE_EVENT");
+            } else {
+                tracing::info!(target: "atlas_voice", kind = "sentence_spoken", chars = text.chars().count(), ms = event.at_ms, "VOICE_EVENT");
+            }
+        }
+        VoiceEventKind::SpeechFinished { sentence_count } => {
+            tracing::info!(target: "atlas_voice", kind = "speech_finished", sentence_count, ms = event.at_ms, "VOICE_EVENT");
+        }
+        VoiceEventKind::StateChanged { state } => {
+            tracing::info!(target: "atlas_voice", kind = "state", state = ?state, ms = event.at_ms, "VOICE_EVENT");
+        }
+        VoiceEventKind::Muted { indicator } => {
+            tracing::info!(target: "atlas_voice", kind = "muted", indicator = %indicator, ms = event.at_ms, "VOICE_EVENT");
+        }
+        VoiceEventKind::UnrecognizedSpeech => {
+            tracing::info!(target: "atlas_voice", kind = "unrecognized_speech", ms = event.at_ms, "VOICE_EVENT");
+        }
+        VoiceEventKind::RawAudioRetained { path } => {
+            tracing::info!(target: "atlas_voice", kind = "raw_audio_retained", path = %path.display(), ms = event.at_ms, "VOICE_EVENT");
+        }
+    }
+}
+
+struct DaemonVoiceAgent {
+    provider: Option<Arc<dyn Provider>>,
+    guard: Arc<Mutex<ToolGuard>>,
+    runtime: tokio::runtime::Handle,
+    model: String,
+    chunks: std::collections::VecDeque<AgentChunk>,
+    receiver: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    cancelled: bool,
+}
+
+impl DaemonVoiceAgent {
+    fn new(state: &DaemonState, runtime: tokio::runtime::Handle) -> Self {
+        Self {
+            provider: state.provider.clone(),
+            guard: Arc::clone(&state.guard),
+            runtime,
+            model: state
+                .configured_model
+                .clone()
+                .unwrap_or_else(|| "default".to_owned()),
+            chunks: std::collections::VecDeque::new(),
+            receiver: None,
+            cancelled: false,
+        }
+    }
+}
+
+fn local_voice_answer(prompt: &str) -> String {
+    let lower = prompt.to_ascii_lowercase();
+    if lower.contains("hello") || lower == "hi" || lower.contains("hey atlas") {
+        "Hello. I am Atlas, and I heard you on the live microphone.".to_owned()
+    } else if lower.contains("what can you do") {
+        "I can listen on the microphone, understand your speech, and answer through the speakers. Configure a model provider for full conversations.".to_owned()
+    } else {
+        format!("I heard you say: {prompt}.")
+    }
+}
+
+impl VoiceAgent for DaemonVoiceAgent {
+    fn start(&mut self, prompt: &str) -> Result<(), atlas_voice::VoiceError> {
+        self.chunks.clear();
+        self.receiver = None;
+        self.cancelled = false;
+        let known = KnownSecrets::new();
+        let visible = match filter_message_for_model(prompt, &known) {
+            FilteredMessage::Visible(text) => text,
+            FilteredMessage::Hidden(_) => {
+                self.chunks.push_back(AgentChunk::Text(
+                    "I cannot process that request.".to_owned(),
+                ));
+                self.chunks.push_back(AgentChunk::Done);
+                return Ok(());
+            }
+        };
+        if let Some(provider) = self.provider.clone() {
+            let guard = Arc::clone(&self.guard);
+            let model = self.model.clone();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            self.receiver = Some(receiver);
+            let runtime = self.runtime.clone();
+            runtime.spawn(async move {
+                let config = AgentConfig {
+                    model,
+                    ..AgentConfig::default()
+                };
+                let result = match Agent::new(provider, guard, config) {
+                    Ok(agent) => match agent.run(&visible).await {
+                        Ok(result) => sanitize_model_output(&result.answer, &known)
+                            .map(|answer| answer.to_string())
+                            .map_err(|_| "The answer was hidden for safety.".to_owned()),
+                        Err(error) => {
+                            tracing::warn!(%error, "voice agent turn failed");
+                            Err("I could not complete that request.".to_owned())
+                        }
+                    },
+                    Err(error) => {
+                        tracing::warn!(%error, "voice agent setup failed");
+                        Err("I could not start the agent.".to_owned())
+                    }
+                };
+                let _ = sender.send(result);
+            });
+        } else {
+            self.chunks
+                .push_back(AgentChunk::Text(local_voice_answer(&visible)));
+            self.chunks.push_back(AgentChunk::Done);
+        }
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Result<Option<AgentChunk>, atlas_voice::VoiceError> {
+        if self.cancelled {
+            return Ok(None);
+        }
+        if let Some(chunk) = self.chunks.pop_front() {
+            return Ok(Some(chunk));
+        }
+        if let Some(receiver) = &self.receiver {
+            match receiver.try_recv() {
+                Ok(Ok(answer)) => {
+                    self.receiver = None;
+                    self.chunks.push_back(AgentChunk::Text(answer));
+                    self.chunks.push_back(AgentChunk::Done);
+                    return Ok(self.chunks.pop_front());
+                }
+                Ok(Err(message)) => {
+                    self.receiver = None;
+                    self.chunks.push_back(AgentChunk::Text(message));
+                    self.chunks.push_back(AgentChunk::Done);
+                    return Ok(self.chunks.pop_front());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.receiver = None;
+                    self.chunks.push_back(AgentChunk::Done);
+                    return Ok(self.chunks.pop_front());
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn cancel(&mut self) {
+        self.cancelled = true;
+        self.receiver = None;
+        self.chunks.clear();
     }
 }
 

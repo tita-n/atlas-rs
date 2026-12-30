@@ -1,14 +1,16 @@
-//! Speech-to-text engines: a local template recognizer and a cloud
+//! Speech-to-text engines: local Whisper through sherpa-onnx and a cloud
 //! OpenAI-compatible transcription client.
 
 use std::fmt;
+use std::path::Path;
 use std::time::Duration;
 
 use reqwest::blocking::{multipart, Client};
+use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig, OfflineWhisperModelConfig};
 use zeroize::Zeroizing;
 
 use crate::audio::AudioBuffer;
-use crate::features::{cosine_similarity, normalize_frame, FeatureConfig, LogMel};
+use crate::models::VoiceModelPaths;
 use crate::VoiceError;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -22,123 +24,89 @@ pub trait SpeechToText {
     fn engine_id(&self) -> &'static str;
 }
 
-/// Local closed-vocabulary recognizer using DTW over log-mel frames. It works
-/// on enrolled command recordings and needs no model download; open-vocabulary
-/// speech uses the cloud engine or a separately installed local engine.
-pub struct TemplateStt {
-    front: LogMel,
-    templates: Vec<(String, Vec<Vec<f32>>)>,
-    max_distance: f32,
+/// Local open-vocabulary speech recognizer using Whisper (ONNX) through
+/// sherpa-onnx. Accepts arbitrary English speech; no command templates.
+pub struct WhisperStt {
+    recognizer: OfflineRecognizer,
+    num_threads: i32,
 }
 
-impl TemplateStt {
-    pub fn new() -> Result<Self, VoiceError> {
+impl WhisperStt {
+    pub fn new(models: &VoiceModelPaths) -> Result<Self, VoiceError> {
+        Self::with_threads(models, 4)
+    }
+
+    pub fn with_threads(models: &VoiceModelPaths, num_threads: i32) -> Result<Self, VoiceError> {
+        if !(1..=32).contains(&num_threads) {
+            return Err(VoiceError::InvalidConfig(
+                "Whisper thread count must be between 1 and 32",
+            ));
+        }
+        let encoder = models.whisper_encoder()?;
+        let decoder = models.whisper_decoder()?;
+        let tokens = models.whisper_tokens()?;
+        let mut config = OfflineRecognizerConfig::default();
+        config.model_config.whisper = OfflineWhisperModelConfig {
+            encoder: Some(path_string(&encoder)?),
+            decoder: Some(path_string(&decoder)?),
+            language: Some("en".to_owned()),
+            task: Some("transcribe".to_owned()),
+            tail_paddings: 0,
+            enable_token_timestamps: false,
+            enable_segment_timestamps: false,
+        };
+        config.model_config.tokens = Some(path_string(&tokens)?);
+        config.model_config.num_threads = num_threads;
+        config.model_config.provider = Some("cpu".to_owned());
+        let recognizer = OfflineRecognizer::create(&config)
+            .ok_or_else(|| VoiceError::Stt("could not create Whisper recognizer".to_owned()))?;
         Ok(Self {
-            front: LogMel::new(FeatureConfig::default())?,
-            templates: Vec::new(),
-            max_distance: 0.18,
+            recognizer,
+            num_threads,
         })
     }
 
-    pub fn with_max_distance(mut self, max_distance: f32) -> Result<Self, VoiceError> {
-        if !(0.0..=1.0).contains(&max_distance) || !max_distance.is_finite() {
-            return Err(VoiceError::InvalidConfig(
-                "STT template threshold must be between 0 and 1",
-            ));
-        }
-        self.max_distance = max_distance;
-        Ok(self)
+    pub fn num_threads(&self) -> i32 {
+        self.num_threads
     }
+}
 
-    pub fn add_template(&mut self, text: &str, audio: &AudioBuffer) -> Result<(), VoiceError> {
-        let text = text.trim();
-        if text.is_empty() || text.chars().any(char::is_control) {
-            return Err(VoiceError::InvalidConfig(
-                "template text must be plain and non-empty",
-            ));
-        }
-        let frames = self.features(audio)?;
-        if frames.len() < 3 {
-            return Err(VoiceError::InvalidAudio("template audio is too short"));
-        }
-        self.templates.push((text.to_owned(), frames));
-        Ok(())
-    }
+fn path_string(path: &Path) -> Result<String, VoiceError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| VoiceError::Stt("model path is not valid UTF-8".to_owned()))
+}
 
-    pub fn template_count(&self) -> usize {
-        self.templates.len()
-    }
-
-    fn features(&self, audio: &AudioBuffer) -> Result<Vec<Vec<f32>>, VoiceError> {
+impl SpeechToText for WhisperStt {
+    fn transcribe(&mut self, audio: &AudioBuffer) -> Result<Transcript, VoiceError> {
         if audio.sample_rate != 16_000 {
             return Err(VoiceError::InvalidAudio("STT audio must be 16 kHz"));
         }
-        let frames = self.front.frames(&audio.samples);
-        Ok(frames.iter().map(|frame| normalize_frame(frame)).collect())
-    }
-}
-
-impl SpeechToText for TemplateStt {
-    fn transcribe(&mut self, audio: &AudioBuffer) -> Result<Transcript, VoiceError> {
-        if self.templates.is_empty() {
-            return Err(VoiceError::Stt(
-                "no local templates are enrolled".to_owned(),
-            ));
-        }
-        let query = self.features(audio)?;
-        if query.len() < 3 || audio.rms() < 0.002 {
+        if audio.samples.len() < 1_600 || audio.rms() < 0.002 {
             return Err(VoiceError::UnrecognizedSpeech);
         }
-        let mut best: Option<(f32, String)> = None;
-        for (text, template) in &self.templates {
-            let distance = dtw_cosine_distance(&query, template);
-            if best
-                .as_ref()
-                .map(|(current, _)| distance < *current)
-                .unwrap_or(true)
-            {
-                best = Some((distance, text.clone()));
-            }
-        }
-        let Some((distance, text)) = best else {
-            return Err(VoiceError::UnrecognizedSpeech);
+        let stream = self.recognizer.create_stream();
+        stream.accept_waveform(16_000, &audio.samples);
+        self.recognizer.decode(&stream);
+        let Some(result) = stream.get_result() else {
+            return Err(VoiceError::Stt("Whisper returned no result".to_owned()));
         };
-        if distance > self.max_distance {
+        let text = result.text.trim().to_owned();
+        if text.is_empty() {
             return Err(VoiceError::UnrecognizedSpeech);
         }
-        Ok(Transcript {
-            text,
-            confidence: (1.0 - distance).clamp(0.0, 1.0),
-        })
+        let confidence = if result.ys_log_probs.is_empty() {
+            0.0
+        } else {
+            let mean = result.ys_log_probs.iter().sum::<f32>() / result.ys_log_probs.len() as f32;
+            mean.exp().clamp(0.0, 1.0)
+        };
+        Ok(Transcript { text, confidence })
     }
 
     fn engine_id(&self) -> &'static str {
-        "local-template"
+        "local-whisper"
     }
-}
-
-fn dtw_cosine_distance(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
-    if a.is_empty() || b.is_empty() {
-        return 1.0;
-    }
-    let rows = a.len();
-    let cols = b.len();
-    let mut previous = vec![f32::MAX; cols + 1];
-    let mut current = vec![f32::MAX; cols + 1];
-    previous[0] = 0.0;
-    for row in 1..=rows {
-        current.fill(f32::MAX);
-        current[0] = 0.0;
-        for col in 1..=cols {
-            let distance = 1.0 - cosine_similarity(&a[row - 1], &b[col - 1]);
-            let cost = distance.clamp(0.0, 1.0);
-            let best_previous = previous[col].min(current[col - 1]).min(previous[col - 1]);
-            current[col] = cost + best_previous;
-        }
-        std::mem::swap(&mut previous, &mut current);
-    }
-    let path = (rows + cols) as f32;
-    (previous[cols] / path).clamp(0.0, 1.0)
 }
 
 pub struct CloudStt {

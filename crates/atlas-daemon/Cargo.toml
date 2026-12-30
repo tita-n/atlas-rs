@@ -17,6 +17,7 @@ atlas-keep = { path = "../atlas-keep" }
 atlas-llm = { path = "../atlas-llm" }
 atlas-memory = { path = "../atlas-memory" }
 atlas-tools = { path = "../atlas-tools" }
+atlas-voice = { path = "../atlas-voice" }
 futures-util.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

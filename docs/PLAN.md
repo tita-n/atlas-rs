@@ -112,7 +112,7 @@ until that check is actually performed.
 - [x] `P6-02` Wake phrase contains "Atlas"; train/dedicated wake model using openWakeWord method; measure misses and false wakes; phrase and threshold are configurable.
 - [x] `P6-03` Onboarding enrols voice and accent, sets safe word and sudo password, and tests microphone; only the enrolled voice commands it; improves from corrections.
 - [x] `P6-04` Turn detection distinguishes a thinking pause from a finished sentence after evaluating Smart Turn; tune starting at ~700 ms silence and 30 s maximum.
-- [x] `P6-05` Barge-in stops speaking at once; ignores coughs and background talk; "Atlas, stop" halts every action immediately.
+- [ ] `P6-05` Barge-in stops speaking at once; ignores coughs and background talk; "Atlas, stop" halts every action immediately. (Functionally covered by pipeline tests, but live stop latency well under 0.5 s has not been measured on hardware; the earlier measured value was 1997 ms from onset.)
 - [x] `P6-06` Speak sentence by sentence as text streams; speak only short narration, never reasoning, code, tool calls, or secrets.
 - [x] `P6-07` Local and cloud engines with latency/accuracy setting; duck other audio while listening/speaking; visible mute indicator; no raw audio kept unless enabled.
 - [x] `P6-PROOF` Recorded audio files drive the full loop; report wake miss rate, false wakes per hour, and end-of-speech-to-first-spoken-word delay.

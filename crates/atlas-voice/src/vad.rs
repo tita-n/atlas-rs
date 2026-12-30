@@ -1,20 +1,33 @@
-//! Energy-based voice activity detection with an adaptive noise floor.
+//! Voice activity detection using Silero VAD through sherpa-onnx.
+
+use std::path::Path;
+
+use sherpa_onnx::{
+    SileroVadModelConfig, VadModelConfig as SherpaVadModelConfig,
+    VoiceActivityDetector as SherpaVad,
+};
+
+use crate::VoiceError;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VadConfig {
-    pub min_speech_frames: usize,
-    pub silence_frames_to_end: usize,
-    pub start_margin: f32,
-    pub min_rms: f32,
+    /// Speech probability threshold (Silero).
+    pub threshold: f32,
+    /// Silence needed before the detector reports the end of speech (seconds).
+    pub min_silence_seconds: f32,
+    /// Minimum speech duration before a segment starts (seconds).
+    pub min_speech_seconds: f32,
+    /// Maximum single speech segment (seconds).
+    pub max_speech_seconds: f32,
 }
 
 impl Default for VadConfig {
     fn default() -> Self {
         Self {
-            min_speech_frames: 3,
-            silence_frames_to_end: 10,
-            start_margin: 2.2,
-            min_rms: 0.006,
+            threshold: 0.5,
+            min_silence_seconds: 0.25,
+            min_speech_seconds: 0.1,
+            max_speech_seconds: 30.0,
         }
     }
 }
@@ -28,34 +41,56 @@ pub struct VadResult {
 }
 
 pub struct VoiceActivityDetector {
-    config: VadConfig,
-    noise_floor: f32,
-    speech: bool,
-    speech_candidate_frames: usize,
-    silence_frames: usize,
-    frames_seen: usize,
+    vad: SherpaVad,
+    was_detected: bool,
 }
 
 impl VoiceActivityDetector {
-    pub fn new(config: VadConfig) -> Self {
-        Self {
-            config,
-            noise_floor: 0.004,
-            speech: false,
-            speech_candidate_frames: 0,
-            silence_frames: 0,
-            frames_seen: 0,
+    pub fn new(config: VadConfig, model: &Path) -> Result<Self, VoiceError> {
+        if !(0.0..=1.0).contains(&config.threshold)
+            || config.min_silence_seconds <= 0.0
+            || config.min_speech_seconds < 0.0
+            || config.max_speech_seconds <= config.min_speech_seconds
+        {
+            return Err(VoiceError::InvalidConfig(
+                "VAD thresholds and durations are invalid",
+            ));
         }
+        let model = model
+            .to_str()
+            .ok_or(VoiceError::InvalidConfig("VAD model path is not UTF-8"))?
+            .to_owned();
+        let model_config = SherpaVadModelConfig {
+            silero_vad: SileroVadModelConfig {
+                model: Some(model),
+                threshold: config.threshold,
+                min_silence_duration: config.min_silence_seconds,
+                min_speech_duration: config.min_speech_seconds,
+                window_size: 512,
+                max_speech_duration: config.max_speech_seconds,
+            },
+            sample_rate: 16_000,
+            num_threads: 2,
+            provider: Some("cpu".to_owned()),
+            debug: false,
+            ..Default::default()
+        };
+        let vad = SherpaVad::create(&model_config, 30.0)
+            .ok_or(VoiceError::InvalidConfig("could not create Silero VAD"))?;
+        Ok(Self {
+            vad,
+            was_detected: false,
+        })
     }
 
+    /// Resets the detector at the start of a new listening window.
     pub fn reset(&mut self) {
-        self.speech = false;
-        self.speech_candidate_frames = 0;
-        self.silence_frames = 0;
+        self.vad.reset();
+        self.was_detected = false;
     }
 
     pub fn is_speech(&self) -> bool {
-        self.speech
+        self.was_detected
     }
 
     pub fn process(&mut self, block: &[f32]) -> VadResult {
@@ -64,72 +99,16 @@ impl VoiceActivityDetector {
         } else {
             (block.iter().map(|sample| sample * sample).sum::<f32>() / block.len() as f32).sqrt()
         };
-        let threshold = (self.noise_floor * self.config.start_margin).max(self.config.min_rms);
-        self.frames_seen += 1;
-        if !self.speech {
-            if rms >= threshold {
-                self.speech_candidate_frames += 1;
-                if self.speech_candidate_frames >= self.config.min_speech_frames {
-                    self.speech = true;
-                    self.silence_frames = 0;
-                    return VadResult {
-                        speech: true,
-                        started: true,
-                        ended: false,
-                        rms,
-                    };
-                }
-            } else {
-                self.speech_candidate_frames = 0;
-                self.track_noise(rms);
-            }
-            VadResult {
-                speech: false,
-                started: false,
-                ended: false,
-                rms,
-            }
-        } else if rms < (self.noise_floor * 1.5).max(self.config.min_rms * 0.6) {
-            self.silence_frames += 1;
-            if self.silence_frames >= self.config.silence_frames_to_end {
-                self.speech = false;
-                self.speech_candidate_frames = 0;
-                return VadResult {
-                    speech: false,
-                    started: false,
-                    ended: true,
-                    rms,
-                };
-            }
-            VadResult {
-                speech: true,
-                started: false,
-                ended: false,
-                rms,
-            }
-        } else {
-            self.silence_frames = 0;
-            VadResult {
-                speech: true,
-                started: false,
-                ended: false,
-                rms,
-            }
+        self.vad.accept_waveform(block);
+        let detected = self.vad.detected();
+        let started = detected && !self.was_detected;
+        let ended = !detected && self.was_detected;
+        self.was_detected = detected;
+        VadResult {
+            speech: detected,
+            started,
+            ended,
+            rms,
         }
-    }
-
-    fn track_noise(&mut self, rms: f32) {
-        if self.frames_seen < 8 {
-            self.noise_floor = (self.noise_floor * 3.0 + rms) / 4.0;
-        } else {
-            self.noise_floor = 0.98 * self.noise_floor + 0.02 * rms;
-        }
-        self.noise_floor = self.noise_floor.clamp(0.0005, 0.2);
-    }
-}
-
-impl Default for VoiceActivityDetector {
-    fn default() -> Self {
-        Self::new(VadConfig::default())
     }
 }

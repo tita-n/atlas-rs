@@ -305,16 +305,50 @@ impl AudioSource for WavSource {
     }
 }
 
-/// Captures 16 kHz mono PCM16 from the system microphone through `arecord`.
+/// Captures 16 kHz mono PCM16 from a PipeWire source. By default it uses the
+/// `atlas_voice.mic` node (real microphone + WebRTC echo cancellation and
+/// noise suppression). Set `ATLAS_VOICE_MIC_TARGET` to override the target or
+/// to `default` to use the system default source.
 pub struct MicrophoneSource {
     child: Child,
     stdout: ChildStdout,
 }
 
+fn pipewire_target(env_name: &str, default: &str) -> Option<String> {
+    match std::env::var(env_name) {
+        Ok(value) if value.trim().eq_ignore_ascii_case("default") || value.trim().is_empty() => {
+            None
+        }
+        Ok(value) => Some(value.trim().to_owned()),
+        Err(_) => Some(default.to_owned()),
+    }
+}
+
 impl MicrophoneSource {
     pub fn open() -> Result<Self, VoiceError> {
-        let mut child = Command::new("/usr/bin/arecord")
-            .args(["-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1"])
+        Self::open_target(pipewire_target("ATLAS_VOICE_MIC_TARGET", "atlas_voice.mic"))
+    }
+
+    pub fn open_target(target: Option<String>) -> Result<Self, VoiceError> {
+        let mut command = Command::new("/usr/bin/pw-record");
+        if let Some(target) = target {
+            command.arg("--target").arg(target);
+        }
+        let mut child = command
+            .args([
+                "--raw",
+                "--latency",
+                "20ms",
+                "--rate",
+                "16000",
+                "--channels",
+                "1",
+                "--channel-map",
+                "MONO",
+                "--format",
+                "s16",
+                "-",
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -448,11 +482,15 @@ struct CommandOutputShared {
     played: Mutex<usize>,
 }
 
-/// Plays TTS audio through `aplay` on a background thread and feeds the
-/// written samples into the echo-cancellation reference ring.
+/// Plays TTS audio through `pw-play` (PipeWire) on a background thread and
+/// feeds the written samples into the echo-cancellation reference ring. By
+/// default it targets `atlas_voice.speaker`, the echo-cancel sink that feeds
+/// the real speakers. `ATLAS_VOICE_SPK_TARGET` overrides the target, or
+/// `default` selects the system default sink.
 pub struct CommandAudioOutput {
     shared: Arc<CommandOutputShared>,
     worker: Option<JoinHandle<()>>,
+    target: Option<Option<String>>,
 }
 
 impl CommandAudioOutput {
@@ -466,7 +504,15 @@ impl CommandAudioOutput {
                 played: Mutex::new(0),
             }),
             worker: None,
+            target: None,
         }
+    }
+
+    /// Overrides the PipeWire sink target. `None` selects the system default sink.
+    pub fn with_target(target: Option<String>) -> Self {
+        let mut output = Self::new();
+        output.target = Some(target);
+        output
     }
 
     fn join_worker(&mut self) {
@@ -492,9 +538,30 @@ impl AudioOutput for CommandAudioOutput {
             reference.clear();
         }
         let shared = Arc::clone(&self.shared);
+        let target = self
+            .target
+            .clone()
+            .unwrap_or_else(|| pipewire_target("ATLAS_VOICE_SPK_TARGET", "atlas_voice.speaker"));
         let worker = thread::spawn(move || {
-            let mut child = match Command::new("/usr/bin/aplay")
-                .args(["-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1"])
+            let mut command = Command::new("/usr/bin/pw-play");
+            if let Some(target) = target {
+                command.arg("--target").arg(target);
+            }
+            let mut child = match command
+                .args([
+                    "--raw",
+                    "--latency",
+                    "20ms",
+                    "--rate",
+                    "16000",
+                    "--channels",
+                    "1",
+                    "--channel-map",
+                    "MONO",
+                    "--format",
+                    "s16",
+                    "-",
+                ])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

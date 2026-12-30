@@ -1,15 +1,16 @@
 //! Phase 6 recorded-audio proof: drives WAV fixtures through the full voice
 //! loop and prints measured metrics before `PHASE6_VOICE_PROOF_PASS`.
 
-use std::path::{Path, PathBuf};
-
 use atlas_core::state::AssistantState;
 use atlas_keep::KnownSecrets;
+mod common;
+
 use atlas_voice::{
-    AgentChunk, AudioBuffer, BufferSource, CloudStt, CloudTts, EspeakTts, LatencyAccuracy,
-    RecordingDucker, ScriptedAgent, TemplateStt, VirtualOutput, VoiceConfig, VoiceEngines,
-    VoiceEventKind, VoicePipeline, VoiceProfile, WakeDetector, WakeModel,
+    AgentChunk, AudioBuffer, BufferSource, CloudStt, CloudTts, LatencyAccuracy, RecordingDucker,
+    ScriptedAgent, VirtualOutput, VoiceConfig, VoiceEngines, VoiceEventKind, VoicePipeline,
+    WakeDetector, WakeModel,
 };
+use common::{enrolled_speaker, fixture, local_stt, local_tts};
 
 const HOLD_OUT_POSITIVES: [&str; 4] = [
     "test_pos_hey_atlas_01",
@@ -32,16 +33,6 @@ const HOLD_OUT_NEGATIVES: [&str; 11] = [
     "command_hello",
 ];
 
-fn fixture_path(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/audio")
-        .join(format!("{name}.wav"))
-}
-
-fn fixture(name: &str) -> AudioBuffer {
-    AudioBuffer::read_wav_file(&fixture_path(name)).expect("proof fixture wav")
-}
-
 fn duration_ms(audio: &AudioBuffer) -> u64 {
     audio.samples.len() as u64 * 1000 / audio.sample_rate as u64
 }
@@ -53,7 +44,9 @@ fn wake_model() -> WakeModel {
 fn sensed_wake(model: &WakeModel, audio: &AudioBuffer) -> bool {
     let mut detector = WakeDetector::new(model.clone(), None).expect("wake detector");
     let mut at_ms = 0_u64;
-    for chunk in audio.samples.chunks(320) {
+    let mut samples = audio.samples.clone();
+    samples.resize(samples.len() + 16_000, 0.0);
+    for chunk in samples.chunks(320) {
         let mut block = chunk.to_vec();
         if block.len() < 320 {
             block.resize(320, 0.0);
@@ -66,35 +59,9 @@ fn sensed_wake(model: &WakeModel, audio: &AudioBuffer) -> bool {
     false
 }
 
-fn local_stt() -> TemplateStt {
-    let mut stt = TemplateStt::new().expect("template stt");
-    for (name, text) in [
-        ("template_what_time", "what time is it"),
-        ("template_turn_on_lights", "turn on the lights"),
-        ("template_hello", "hello atlas"),
-        ("template_stop", "atlas stop"),
-    ] {
-        stt.add_template(text, &fixture(name)).expect("template");
-    }
-    stt
-}
-
-fn enrolled_profile() -> VoiceProfile {
-    VoiceProfile::enroll(
-        &[
-            fixture("enroll_owner_01"),
-            fixture("enroll_owner_02"),
-            fixture("enroll_owner_03"),
-        ],
-        "American",
-        0.45,
-    )
-    .expect("voice profile")
-}
-
 fn make_pipeline(agent_chunks: Vec<AgentChunk>) -> (VoicePipeline, RecordingDucker, ScriptedAgent) {
     let wake = WakeDetector::new(wake_model(), None).expect("wake detector");
-    let profile = enrolled_profile();
+    let speaker = enrolled_speaker();
     let cloud_stt =
         CloudStt::new("http://127.0.0.1:9/stt", "sk-proof", "whisper-1").expect("cloud stt");
     let cloud_tts =
@@ -102,7 +69,7 @@ fn make_pipeline(agent_chunks: Vec<AgentChunk>) -> (VoicePipeline, RecordingDuck
     let engines = VoiceEngines {
         local_stt: Box::new(local_stt()),
         cloud_stt: Box::new(cloud_stt),
-        local_tts: Box::new(EspeakTts::new()),
+        local_tts: local_tts(),
         cloud_tts: Box::new(cloud_tts),
     };
     let ducker = RecordingDucker::new();
@@ -116,7 +83,7 @@ fn make_pipeline(agent_chunks: Vec<AgentChunk>) -> (VoicePipeline, RecordingDuck
             ..VoiceConfig::default()
         },
         wake,
-        profile,
+        speaker,
         engines,
         Box::new(VirtualOutput::new()),
         Box::new(ducker),

@@ -5,7 +5,7 @@ use atlas_guard::dangerous_approval::SafeWord;
 use atlas_guard::sudo_password::{SudoPassword, SudoPasswordStore};
 
 use crate::audio::{AudioBuffer, AudioSource};
-use crate::speaker::VoiceProfile;
+use crate::speaker::{SpeakerEmbedder, VoiceProfile};
 use crate::VoiceError;
 
 pub trait SudoPasswordSink {
@@ -64,6 +64,7 @@ pub fn test_microphone(source: &mut dyn AudioSource) -> Result<MicrophoneTestRes
 }
 
 pub fn onboard(
+    embedder: &dyn SpeakerEmbedder,
     samples: &[AudioBuffer],
     accent: &str,
     safe_word: &str,
@@ -75,7 +76,7 @@ pub fn onboard(
         SafeWord::new(safe_word).map_err(|error| VoiceError::Onboarding(error.to_string()))?;
     let password = SudoPassword::new(sudo_password)
         .map_err(|error| VoiceError::Onboarding(error.to_string()))?;
-    let profile = VoiceProfile::enroll(samples, accent, 0.45)?;
+    let profile = VoiceProfile::enroll(embedder, samples, accent, 0.45)?;
     store
         .store_sudo_password(&password)
         .map_err(VoiceError::Onboarding)?;

@@ -6,21 +6,21 @@
 
 use std::collections::VecDeque;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use atlas_core::state::{AssistantState, AssistantStateMachine};
 use atlas_keep::KnownSecrets;
 
 use crate::audio::{AudioBuffer, AudioDucker, AudioOutput, AudioSource};
-use crate::frontend::AudioFrontEnd;
+use crate::models::VoiceModelPaths;
 use crate::narration::{NarrationFilter, SentenceStreamer};
 use crate::speaker::EnrolledSpeaker;
 use crate::stt::{SpeechToText, Transcript};
 use crate::tts::SpeechSynthesizer;
 use crate::turn::{SmartTurn, TurnConfig, TurnDecision};
 use crate::vad::{VadConfig, VoiceActivityDetector};
-use crate::wake::WakeDetector;
+use crate::wake::{phrase_matches_transcript, WakeDetector, WakeModel};
 use crate::VoiceError;
 
 const BLOCK_SAMPLES: usize = 320;
@@ -168,6 +168,8 @@ pub struct VoiceConfig {
     pub retain_raw_audio: bool,
     pub raw_audio_dir: Option<PathBuf>,
     pub max_session_ms: u64,
+    pub models_dir: PathBuf,
+    pub confirm_wake_with_stt: bool,
 }
 
 impl Default for VoiceConfig {
@@ -180,6 +182,8 @@ impl Default for VoiceConfig {
             retain_raw_audio: false,
             raw_audio_dir: None,
             max_session_ms: 120_000,
+            models_dir: VoiceModelPaths::resolve().root().to_path_buf(),
+            confirm_wake_with_stt: false,
         }
     }
 }
@@ -187,6 +191,7 @@ impl Default for VoiceConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub enum VoiceEventKind {
     Wake { score: f32 },
+    WakeRejected,
     SpeakerRejected,
     Transcript { text: String },
     BargeIn,
@@ -239,8 +244,6 @@ struct ListeningState {
     speech_ms: u64,
     silence_ms: u64,
     had_speech: bool,
-    evaluated: bool,
-    transcript: Option<Transcript>,
 }
 
 enum ListeningOutcome {
@@ -252,28 +255,24 @@ enum ListeningOutcome {
 }
 
 impl ListeningState {
-    fn new() -> Self {
-        Self {
-            vad: VoiceActivityDetector::new(VadConfig::default()),
+    fn new(vad_model: &Path) -> Result<Self, VoiceError> {
+        Ok(Self {
+            vad: VoiceActivityDetector::new(VadConfig::default(), vad_model)?,
             audio: Vec::new(),
             speech_ms: 0,
             silence_ms: 0,
             had_speech: false,
-            evaluated: false,
-            transcript: None,
-        }
+        })
     }
 
-    fn from_barge(vad: VoiceActivityDetector, audio: Vec<f32>, speech_ms: u64) -> Self {
-        Self {
-            vad,
+    fn from_barge(vad_model: &Path, audio: Vec<f32>, speech_ms: u64) -> Result<Self, VoiceError> {
+        Ok(Self {
+            vad: VoiceActivityDetector::new(VadConfig::default(), vad_model)?,
             audio,
             speech_ms,
             silence_ms: 0,
             had_speech: true,
-            evaluated: false,
-            transcript: None,
-        }
+        })
     }
 
     fn step(
@@ -281,7 +280,7 @@ impl ListeningState {
         clean: &[f32],
         ring_tail: &[f32],
         stt: &mut dyn SpeechToText,
-        turn: SmartTurn,
+        turn: &mut SmartTurn,
     ) -> Result<ListeningOutcome, VoiceError> {
         let result = self.vad.process(clean);
         if !self.had_speech {
@@ -298,35 +297,25 @@ impl ListeningState {
             }
             self.speech_ms += BLOCK_MS;
             self.silence_ms = 0;
-            if self.evaluated {
-                self.evaluated = false;
-                self.transcript = None;
-            }
         } else {
             self.silence_ms += BLOCK_MS;
         }
         let config = turn.config();
         if self.speech_ms >= config.max_turn_ms {
-            let transcript = self.ensure_transcript(stt);
+            let transcript = stt
+                .transcribe(&AudioBuffer::new_16k(self.audio.clone()))
+                .ok();
             return Ok(ListeningOutcome::Finished {
                 transcript,
                 audio: AudioBuffer::new_16k(self.audio.clone()),
             });
         }
         if self.had_speech && self.silence_ms >= config.base_silence_ms {
-            if !self.evaluated {
-                self.transcript = stt
+            let decision = turn.evaluate(self.speech_ms, self.silence_ms, &self.audio)?;
+            if decision != TurnDecision::Continue {
+                let transcript = stt
                     .transcribe(&AudioBuffer::new_16k(self.audio.clone()))
                     .ok();
-                self.evaluated = true;
-            }
-            let decision = turn.evaluate(
-                self.speech_ms,
-                self.silence_ms,
-                self.transcript.as_ref().map(|item| item.text.as_str()),
-            );
-            if decision != TurnDecision::Continue {
-                let transcript = self.ensure_transcript(stt);
                 return Ok(ListeningOutcome::Finished {
                     transcript,
                     audio: AudioBuffer::new_16k(self.audio.clone()),
@@ -334,14 +323,6 @@ impl ListeningState {
             }
         }
         Ok(ListeningOutcome::Continue)
-    }
-
-    fn ensure_transcript(&self, stt: &mut dyn SpeechToText) -> Option<Transcript> {
-        if let Some(transcript) = &self.transcript {
-            return Some(transcript.clone());
-        }
-        stt.transcribe(&AudioBuffer::new_16k(self.audio.clone()))
-            .ok()
     }
 }
 
@@ -356,7 +337,8 @@ pub struct VoicePipeline {
     narration: NarrationFilter,
     turn: SmartTurn,
     state: AssistantStateMachine,
-    frontend: AudioFrontEnd,
+    vad_model: PathBuf,
+    stop: WakeDetector,
     listening: Option<ListeningState>,
     active_agent: Option<ActiveAgent>,
     tts_queue: VecDeque<QueuedSentence>,
@@ -370,6 +352,43 @@ pub struct VoicePipeline {
     eos_wall: Instant,
     raw_input: Vec<f32>,
     wake_guard_ms: u64,
+}
+
+fn trim_silence(audio: AudioBuffer) -> AudioBuffer {
+    let samples = &audio.samples;
+    let window = 160_usize;
+    let threshold = 0.01_f32;
+    let window_rms = |start: usize| -> f32 {
+        let end = (start + window).min(samples.len());
+        if end <= start {
+            return 0.0;
+        }
+        let energy: f32 = samples[start..end]
+            .iter()
+            .map(|sample| sample * sample)
+            .sum();
+        (energy / (end - start) as f32).sqrt()
+    };
+    let mut first = None;
+    let mut last = 0_usize;
+    let mut start = 0_usize;
+    while start < samples.len() {
+        if window_rms(start) >= threshold {
+            if first.is_none() {
+                first = Some(start);
+            }
+            last = (start + window).min(samples.len());
+        }
+        start += window;
+    }
+    match first {
+        Some(first) if last > first => {
+            let begin = first.saturating_sub(window);
+            let end = (last + window).min(samples.len());
+            AudioBuffer::new_16k(samples[begin..end].to_vec())
+        }
+        _ => audio,
+    }
 }
 
 impl VoicePipeline {
@@ -396,7 +415,13 @@ impl VoicePipeline {
         if wake.phrase().trim().is_empty() {
             return Err(VoiceError::InvalidConfig("wake phrase must not be empty"));
         }
-        let turn = SmartTurn::new(config.turn)?;
+        let models = VoiceModelPaths::new(config.models_dir.clone());
+        let vad_model = models.silero_vad()?;
+        let turn = SmartTurn::new(config.turn, &models.smart_turn()?)?;
+        let mut stop = WakeDetector::new(WakeModel::load(&models.stop_model()?)?, None)?;
+        stop.set_required_hits(1);
+        stop.set_cooldown_ms(250);
+        let barge_vad = VoiceActivityDetector::new(VadConfig::default(), &vad_model)?;
         let mut state = AssistantStateMachine::new(AssistantState::Idle);
         if config.muted {
             state
@@ -414,11 +439,12 @@ impl VoicePipeline {
             narration: NarrationFilter::default(),
             turn,
             state,
-            frontend: AudioFrontEnd::new(),
+            vad_model,
+            stop,
             listening: None,
             active_agent: None,
             tts_queue: VecDeque::new(),
-            barge_vad: VoiceActivityDetector::default(),
+            barge_vad,
             barge_buffer: Vec::new(),
             barge_speech_ms: 0,
             barge_next_check_ms: 0,
@@ -441,13 +467,6 @@ impl VoicePipeline {
             Some("MUTED")
         } else {
             None
-        }
-    }
-
-    fn choose_stt(&mut self) -> &mut dyn SpeechToText {
-        match self.config.engine_setting.for_engines() {
-            EngineKind::Local => self.engines.local_stt.as_mut(),
-            EngineKind::Cloud => self.engines.cloud_stt.as_mut(),
         }
     }
 
@@ -512,7 +531,7 @@ impl VoicePipeline {
     }
 
     fn reset_barge(&mut self) {
-        self.barge_vad = VoiceActivityDetector::default();
+        self.barge_vad.reset();
         self.barge_buffer.clear();
         self.barge_speech_ms = 0;
         self.barge_next_check_ms = 0;
@@ -635,8 +654,7 @@ impl VoicePipeline {
             self.transition(AssistantState::Idle, at_ms, report)?;
             return Ok(());
         };
-        let owner =
-            matches!(self.speaker.check(&audio), Ok(verification) if verification.is_owner());
+        let owner = matches!(self.speaker.check(&trim_silence(audio.clone())), Ok(verification) if verification.is_owner());
         if !owner {
             report.events.push(VoiceEvent {
                 at_ms,
@@ -705,6 +723,25 @@ impl VoicePipeline {
         source: &mut S,
         agent: &mut dyn VoiceAgent,
     ) -> Result<SessionReport, VoiceError> {
+        self.run_session_inner(source, agent, &mut |_| {})
+    }
+
+    /// Runs a session and calls `observer` for each event as it occurs.
+    pub fn run_session_observed<S: AudioSource + ?Sized>(
+        &mut self,
+        source: &mut S,
+        agent: &mut dyn VoiceAgent,
+        observer: &mut dyn FnMut(&VoiceEvent),
+    ) -> Result<SessionReport, VoiceError> {
+        self.run_session_inner(source, agent, observer)
+    }
+
+    fn run_session_inner<S: AudioSource + ?Sized>(
+        &mut self,
+        source: &mut S,
+        agent: &mut dyn VoiceAgent,
+        observer: &mut dyn FnMut(&VoiceEvent),
+    ) -> Result<SessionReport, VoiceError> {
         let mut report = SessionReport::default();
         report.states_seen.push(self.state.current());
         if self.state.current() == AssistantState::Muted {
@@ -717,7 +754,12 @@ impl VoicePipeline {
         }
         let mut at_ms = 0_u64;
         let mut source_done = false;
+        let mut emitted = 0_usize;
         while at_ms < self.config.max_session_ms {
+            for event in &report.events[emitted..] {
+                observer(event);
+            }
+            emitted = report.events.len();
             let current = self.state.current();
             if source_done
                 && matches!(
@@ -761,24 +803,74 @@ impl VoicePipeline {
                 at_ms += BLOCK_MS;
                 continue;
             }
-            let reference = if self.output.is_active() {
-                self.output.tick_reference(BLOCK_SAMPLES)
-            } else {
-                vec![0.0_f32; BLOCK_SAMPLES]
-            };
-            let clean = self.frontend.process_block(&mic, &reference);
+            if self.output.is_active() {
+                let _ = self.output.tick_reference(BLOCK_SAMPLES);
+            }
+            // PipeWire's WebRTC echo-cancel node already removed speaker echo
+            // and background noise before the samples reach this block.
+            let clean = mic;
             self.push_ring(&clean);
             let state_now = self.state.current();
+            let stop_events = self.stop.push(&clean, at_ms);
+            if !stop_events.is_empty()
+                && matches!(
+                    state_now,
+                    AssistantState::Thinking | AssistantState::Speaking | AssistantState::Acting
+                )
+            {
+                let stop_audio = AudioBuffer::new_16k(self.ring.iter().copied().collect());
+                let owner = matches!(
+                    self.speaker.check(&trim_silence(stop_audio.clone())),
+                    Ok(verification) if verification.is_owner()
+                );
+                if owner {
+                    self.output.stop()?;
+                    self.listening = None;
+                    self.reset_barge();
+                    self.cancel_active_agent(agent, at_ms, &mut report);
+                    self.tts_queue.clear();
+                    report.stop_count += 1;
+                    report.events.push(VoiceEvent {
+                        at_ms,
+                        kind: VoiceEventKind::Stop,
+                    });
+                    self.transition(AssistantState::Idle, at_ms, &mut report)?;
+                    self.sync_ducker(&mut report)?;
+                    at_ms += BLOCK_MS;
+                    continue;
+                }
+            }
             match state_now {
                 AssistantState::Idle => {
                     let events = self.wake.push(&clean, at_ms);
                     if let Some(event) = events.into_iter().next() {
                         let wake_audio = AudioBuffer::new_16k(self.ring.iter().copied().collect());
-                        let owner = matches!(
-                            self.speaker.check(&wake_audio),
-                            Ok(verification) if verification.is_owner()
-                        );
-                        if owner {
+                        if self.config.confirm_wake_with_stt {
+                            let phrase = self.wake.phrase().to_owned();
+                            let confirmed = self
+                                .engines
+                                .local_stt
+                                .transcribe(&wake_audio)
+                                .map(|transcript| {
+                                    phrase_matches_transcript(&transcript.text, &phrase)
+                                })
+                                .unwrap_or(false);
+                            if confirmed {
+                                report.events.push(VoiceEvent {
+                                    at_ms,
+                                    kind: VoiceEventKind::Wake { score: event.score },
+                                });
+                                self.ring.clear();
+                                self.wake_guard_ms = 600;
+                                self.transition(AssistantState::Listening, at_ms, &mut report)?;
+                                self.listening = Some(ListeningState::new(&self.vad_model)?);
+                            } else {
+                                report.events.push(VoiceEvent {
+                                    at_ms,
+                                    kind: VoiceEventKind::WakeRejected,
+                                });
+                            }
+                        } else {
                             report.events.push(VoiceEvent {
                                 at_ms,
                                 kind: VoiceEventKind::Wake { score: event.score },
@@ -786,12 +878,7 @@ impl VoicePipeline {
                             self.ring.clear();
                             self.wake_guard_ms = 600;
                             self.transition(AssistantState::Listening, at_ms, &mut report)?;
-                            self.listening = Some(ListeningState::new());
-                        } else {
-                            report.events.push(VoiceEvent {
-                                at_ms,
-                                kind: VoiceEventKind::SpeakerRejected,
-                            });
+                            self.listening = Some(ListeningState::new(&self.vad_model)?);
                         }
                     }
                 }
@@ -805,9 +892,17 @@ impl VoicePipeline {
                         continue;
                     };
                     let tail = self.ring_tail(4_800);
-                    let turn = self.turn;
                     let outcome = {
-                        let stt = self.choose_stt();
+                        let VoicePipeline {
+                            config,
+                            engines,
+                            turn,
+                            ..
+                        } = self;
+                        let stt: &mut dyn SpeechToText = match config.engine_setting.for_engines() {
+                            EngineKind::Local => engines.local_stt.as_mut(),
+                            EngineKind::Cloud => engines.cloud_stt.as_mut(),
+                        };
                         listening.step(&clean, &tail, stt, turn)?
                     };
                     match outcome {
@@ -823,14 +918,14 @@ impl VoicePipeline {
                     let vad_result = self.barge_vad.process(&clean);
                     if vad_result.speech {
                         if vad_result.started {
-                            self.barge_buffer = self.ring_tail(2_400);
+                            self.barge_buffer = self.ring_tail(16_000);
                             self.barge_speech_ms = 60;
                             self.barge_next_check_ms = 250;
                         } else {
                             self.barge_buffer.extend_from_slice(&clean);
                             self.barge_speech_ms += BLOCK_MS;
                         }
-                        const BARGE_WINDOW_SAMPLES: usize = 8_000;
+                        const BARGE_WINDOW_SAMPLES: usize = 32_000;
                         if self.barge_buffer.len() > BARGE_WINDOW_SAMPLES {
                             let drop = self.barge_buffer.len() - BARGE_WINDOW_SAMPLES;
                             self.barge_buffer.drain(..drop);
@@ -839,16 +934,14 @@ impl VoicePipeline {
                             self.barge_next_check_ms = self.barge_speech_ms + 300;
                             let audio = AudioBuffer::new_16k(self.barge_buffer.clone());
                             let owner = matches!(
-                                self.speaker.check(&audio),
+                                self.speaker.check(&trim_silence(audio.clone())),
                                 Ok(verification) if verification.is_owner()
                             );
                             if owner {
                                 self.output.stop()?;
-                                let barge_vad = std::mem::take(&mut self.barge_vad);
                                 let barge_audio = std::mem::take(&mut self.barge_buffer);
                                 let barge_speech = self.barge_speech_ms;
-                                self.barge_speech_ms = 0;
-                                self.barge_next_check_ms = 0;
+                                self.reset_barge();
                                 self.cancel_active_agent(agent, at_ms, &mut report);
                                 report.barge_in_count += 1;
                                 report.events.push(VoiceEvent {
@@ -857,10 +950,10 @@ impl VoicePipeline {
                                 });
                                 self.transition(AssistantState::Listening, at_ms, &mut report)?;
                                 self.listening = Some(ListeningState::from_barge(
-                                    barge_vad,
+                                    &self.vad_model,
                                     barge_audio,
                                     barge_speech,
-                                ));
+                                )?);
                             }
                         }
                     } else if vad_result.ended {
@@ -902,6 +995,9 @@ impl VoicePipeline {
                     kind: VoiceEventKind::RawAudioRetained { path },
                 });
             }
+        }
+        for event in &report.events[emitted..] {
+            observer(event);
         }
         report.output_played_samples = self.output.played_samples();
         Ok(report)

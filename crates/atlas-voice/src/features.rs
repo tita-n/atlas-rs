@@ -201,16 +201,6 @@ pub fn normalize_frame(frame: &[f32]) -> Vec<f32> {
     frame.iter().map(|value| (value - mean) / scale).collect()
 }
 
-/// Centers each frame around its own mean but keeps the relative spectral
-/// shape. Used for speaker embeddings, where spectral shape carries identity.
-pub fn center_frame(frame: &[f32]) -> Vec<f32> {
-    if frame.is_empty() {
-        return Vec::new();
-    }
-    let mean = frame.iter().sum::<f32>() / frame.len() as f32;
-    frame.iter().map(|value| value - mean).collect()
-}
-
 pub fn l2_normalize(values: &mut [f32]) {
     let norm = values.iter().map(|value| value * value).sum::<f32>().sqrt();
     if norm > 1e-8 {

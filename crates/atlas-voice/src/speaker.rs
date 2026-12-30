@@ -1,16 +1,19 @@
-//! Speaker enrolment, verification, and correction-based improvement.
+//! Speaker enrolment, verification, and correction-based improvement using a
+//! trained speaker embedding model (WeSpeaker ResNet34 through sherpa-onnx).
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use atlas_guard::dangerous_approval::{VoiceVerification, VoiceVerifier};
 use serde::{Deserialize, Serialize};
+use sherpa_onnx::{SpeakerEmbeddingExtractor, SpeakerEmbeddingExtractorConfig};
 
 use crate::audio::AudioBuffer;
-use crate::features::{center_frame, cosine_similarity, l2_normalize, FeatureConfig, LogMel};
+use crate::features::{cosine_similarity, l2_normalize};
 use crate::VoiceError;
 
-pub type EnrolledSpeaker = VoiceProfile;
+pub const WESPEAKER_MODEL_ID: &str = "wespeaker_en_voxceleb_resnet34_LM";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SpeakerVerification {
@@ -30,8 +33,80 @@ pub struct CorrectionOutcome {
     pub after: SpeakerVerification,
 }
 
+/// Computes a speaker embedding for 16 kHz mono audio.
+pub trait SpeakerEmbedder: Send + Sync {
+    fn embed(&self, audio: &AudioBuffer) -> Result<Vec<f32>, VoiceError>;
+    fn model_id(&self) -> &'static str;
+}
+
+/// Trained WeSpeaker speaker verification model.
+pub struct WeSpeakerEmbedder {
+    extractor: SpeakerEmbeddingExtractor,
+}
+
+impl WeSpeakerEmbedder {
+    pub fn from_model(path: &Path) -> Result<Self, VoiceError> {
+        let model = path
+            .to_str()
+            .ok_or_else(|| VoiceError::InvalidSpeakerProfile("model path is not UTF-8".to_owned()))?
+            .to_owned();
+        let config = SpeakerEmbeddingExtractorConfig {
+            model: Some(model),
+            num_threads: 2,
+            debug: false,
+            provider: Some("cpu".to_owned()),
+        };
+        let extractor = SpeakerEmbeddingExtractor::create(&config).ok_or_else(|| {
+            VoiceError::InvalidSpeakerProfile("could not load WeSpeaker model".to_owned())
+        })?;
+        Ok(Self { extractor })
+    }
+
+    pub fn dim(&self) -> i32 {
+        self.extractor.dim()
+    }
+}
+
+impl SpeakerEmbedder for WeSpeakerEmbedder {
+    fn embed(&self, audio: &AudioBuffer) -> Result<Vec<f32>, VoiceError> {
+        if audio.sample_rate != 16_000 {
+            return Err(VoiceError::InvalidAudio("speaker audio must be 16 kHz"));
+        }
+        if audio.samples.len() < 1_600 || audio.rms() < 0.002 {
+            return Err(VoiceError::InvalidSpeakerProfile(
+                "audio sample is too short or too quiet".to_owned(),
+            ));
+        }
+        let stream = self.extractor.create_stream().ok_or_else(|| {
+            VoiceError::InvalidSpeakerProfile("could not create speaker stream".to_owned())
+        })?;
+        stream.accept_waveform(16_000, &audio.samples);
+        stream.input_finished();
+        if !self.extractor.is_ready(&stream) {
+            return Err(VoiceError::InvalidSpeakerProfile(
+                "audio sample is too short for a speaker embedding".to_owned(),
+            ));
+        }
+        let embedding = self
+            .extractor
+            .compute(&stream)
+            .ok_or_else(|| VoiceError::InvalidSpeakerProfile("embedding failed".to_owned()))?;
+        if embedding.is_empty() || embedding.iter().any(|value| !value.is_finite()) {
+            return Err(VoiceError::InvalidSpeakerProfile(
+                "embedding contains invalid values".to_owned(),
+            ));
+        }
+        Ok(embedding)
+    }
+
+    fn model_id(&self) -> &'static str {
+        WESPEAKER_MODEL_ID
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceProfile {
+    embedding_model: String,
     owner_centroid: Vec<f32>,
     owner_samples: usize,
     #[serde(default)]
@@ -43,6 +118,7 @@ pub struct VoiceProfile {
 
 impl VoiceProfile {
     pub fn enroll(
+        embedder: &dyn SpeakerEmbedder,
         samples: &[AudioBuffer],
         accent: &str,
         threshold: f32,
@@ -65,7 +141,7 @@ impl VoiceProfile {
         }
         let embeddings = samples
             .iter()
-            .map(embed_audio)
+            .map(|sample| embedder.embed(sample))
             .collect::<Result<Vec<_>, _>>()?;
         let dim = embeddings[0].len();
         let mut centroid = vec![0.0_f32; dim];
@@ -83,14 +159,17 @@ impl VoiceProfile {
             *slot /= embeddings.len() as f32;
         }
         l2_normalize(&mut centroid);
-        Ok(Self {
+        let profile = Self {
+            embedding_model: embedder.model_id().to_owned(),
             owner_centroid: centroid,
             owner_samples: embeddings.len(),
             positive_examples: Vec::new(),
             negatives: Vec::new(),
             accent: accent.to_owned(),
             threshold,
-        })
+        };
+        profile.validate(embedder.model_id())?;
+        Ok(profile)
     }
 
     pub fn accent(&self) -> &str {
@@ -109,8 +188,18 @@ impl VoiceProfile {
         self.negatives.len()
     }
 
-    pub fn validate(&self) -> Result<(), VoiceError> {
+    pub fn embedding_model(&self) -> &str {
+        &self.embedding_model
+    }
+
+    pub fn validate(&self, expected_model: &str) -> Result<(), VoiceError> {
         let dim = self.owner_centroid.len();
+        if self.embedding_model != expected_model {
+            return Err(VoiceError::InvalidSpeakerProfile(format!(
+                "profile uses embedding model {:?}, expected {:?}",
+                self.embedding_model, expected_model
+            )));
+        }
         if dim == 0
             || self.owner_samples < 3
             || !(0.3..=0.99).contains(&self.threshold)
@@ -136,8 +225,13 @@ impl VoiceProfile {
         Ok(())
     }
 
-    pub fn similarity(&self, audio: &AudioBuffer) -> Result<f32, VoiceError> {
-        let embedding = embed_audio(audio)?;
+    pub fn similarity(
+        &self,
+        embedder: &dyn SpeakerEmbedder,
+        audio: &AudioBuffer,
+    ) -> Result<f32, VoiceError> {
+        self.validate(embedder.model_id())?;
+        let embedding = embedder.embed(audio)?;
         Ok(self.owner_similarity(&embedding))
     }
 
@@ -149,8 +243,13 @@ impl VoiceProfile {
         best
     }
 
-    pub fn negative_similarity(&self, audio: &AudioBuffer) -> Result<f32, VoiceError> {
-        let embedding = embed_audio(audio)?;
+    pub fn negative_similarity(
+        &self,
+        embedder: &dyn SpeakerEmbedder,
+        audio: &AudioBuffer,
+    ) -> Result<f32, VoiceError> {
+        self.validate(embedder.model_id())?;
+        let embedding = embedder.embed(audio)?;
         Ok(self
             .negatives
             .iter()
@@ -158,8 +257,13 @@ impl VoiceProfile {
             .fold(0.0_f32, f32::max))
     }
 
-    pub fn check(&self, audio: &AudioBuffer) -> Result<SpeakerVerification, VoiceError> {
-        let embedding = embed_audio(audio)?;
+    pub fn check(
+        &self,
+        embedder: &dyn SpeakerEmbedder,
+        audio: &AudioBuffer,
+    ) -> Result<SpeakerVerification, VoiceError> {
+        self.validate(embedder.model_id())?;
+        let embedding = embedder.embed(audio)?;
         let similarity = self.owner_similarity(&embedding);
         let negative_similarity = self
             .negatives
@@ -180,11 +284,13 @@ impl VoiceProfile {
     /// When a sample was wrongly accepted, store it as a negative example.
     pub fn apply_correction(
         &mut self,
+        embedder: &dyn SpeakerEmbedder,
         audio: &AudioBuffer,
         corrected_owner: bool,
     ) -> Result<CorrectionOutcome, VoiceError> {
-        let before = self.check(audio)?;
-        let embedding = embed_audio(audio)?;
+        self.validate(embedder.model_id())?;
+        let before = self.check(embedder, audio)?;
+        let embedding = embedder.embed(audio)?;
         if corrected_owner {
             let count = self.owner_samples as f32;
             for (slot, value) in self.owner_centroid.iter_mut().zip(&embedding) {
@@ -208,11 +314,12 @@ impl VoiceProfile {
             }
             self.negatives.push(embedding);
         }
-        let after = self.check(audio)?;
+        let after = self.check(embedder, audio)?;
         Ok(CorrectionOutcome { before, after })
     }
 
     pub fn save(&self, path: &Path) -> Result<(), VoiceError> {
+        self.validate(&self.embedding_model)?;
         let text = serde_json::to_string_pretty(self)
             .map_err(|error| VoiceError::InvalidSpeakerProfile(error.to_string()))?;
         fs::write(path, text)?;
@@ -223,12 +330,65 @@ impl VoiceProfile {
         let text = fs::read_to_string(path)?;
         let profile: Self = serde_json::from_str(&text)
             .map_err(|error| VoiceError::InvalidSpeakerProfile(error.to_string()))?;
-        profile.validate()?;
+        profile.validate(&profile.embedding_model)?;
         Ok(profile)
     }
 }
 
-impl VoiceVerifier for VoiceProfile {
+/// Verified owner speaker: trained embedder plus enrolled profile.
+#[derive(Clone)]
+pub struct EnrolledSpeaker {
+    embedder: Arc<dyn SpeakerEmbedder>,
+    profile: VoiceProfile,
+}
+
+impl std::fmt::Debug for EnrolledSpeaker {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EnrolledSpeaker")
+            .field("embedder", &self.embedder.model_id())
+            .field("accent", &self.profile.accent)
+            .field("threshold", &self.profile.threshold)
+            .finish()
+    }
+}
+
+impl EnrolledSpeaker {
+    pub fn new(
+        embedder: Arc<dyn SpeakerEmbedder>,
+        profile: VoiceProfile,
+    ) -> Result<Self, VoiceError> {
+        profile.validate(embedder.model_id())?;
+        Ok(Self { embedder, profile })
+    }
+
+    pub fn embedder(&self) -> &dyn SpeakerEmbedder {
+        self.embedder.as_ref()
+    }
+
+    pub fn profile(&self) -> &VoiceProfile {
+        &self.profile
+    }
+
+    pub fn check(&self, audio: &AudioBuffer) -> Result<SpeakerVerification, VoiceError> {
+        self.profile.check(self.embedder.as_ref(), audio)
+    }
+
+    pub fn apply_correction(
+        &mut self,
+        audio: &AudioBuffer,
+        corrected_owner: bool,
+    ) -> Result<CorrectionOutcome, VoiceError> {
+        self.profile
+            .apply_correction(self.embedder.as_ref(), audio, corrected_owner)
+    }
+
+    pub fn save_profile(&self, path: &Path) -> Result<(), VoiceError> {
+        self.profile.save(path)
+    }
+}
+
+impl VoiceVerifier for EnrolledSpeaker {
     fn verify(&self, audio: &[u8]) -> VoiceVerification {
         let Ok(buffer) = AudioBuffer::read_wav_bytes(audio) else {
             return VoiceVerification::Unavailable;
@@ -239,151 +399,4 @@ impl VoiceVerifier for VoiceProfile {
             Err(_) => VoiceVerification::Unavailable,
         }
     }
-}
-
-fn embed_audio(audio: &AudioBuffer) -> Result<Vec<f32>, VoiceError> {
-    if audio.sample_rate != 16_000 {
-        return Err(VoiceError::InvalidAudio("speaker audio must be 16 kHz"));
-    }
-    if audio.samples.len() < 1_600 || audio.rms() < 0.002 {
-        return Err(VoiceError::InvalidSpeakerProfile(
-            "audio sample is too short or too quiet".to_owned(),
-        ));
-    }
-    let front = LogMel::new(FeatureConfig::default())?;
-    let frames = front.frames(&audio.samples);
-    if frames.len() < 10 {
-        return Err(VoiceError::InvalidSpeakerProfile(
-            "audio sample is too short for a speaker embedding".to_owned(),
-        ));
-    }
-    let hop = front.config().hop_size;
-    let frame_size = front.config().frame_size;
-    let mut active_frames = Vec::new();
-    for (index, frame) in frames.iter().enumerate() {
-        let start = index * hop;
-        let end = (start + frame_size).min(audio.samples.len());
-        if start >= end {
-            continue;
-        }
-        let rms = (audio.samples[start..end]
-            .iter()
-            .map(|sample| sample * sample)
-            .sum::<f32>()
-            / (end - start) as f32)
-            .sqrt();
-        if rms > 0.008 {
-            active_frames.push(frame.clone());
-        }
-    }
-    if active_frames.len() < 10 {
-        return Err(VoiceError::InvalidSpeakerProfile(
-            "audio sample has too little speech".to_owned(),
-        ));
-    }
-    let bins = front.config().mel_bins;
-    let mut mean = vec![0.0_f32; bins];
-    let mut square = vec![0.0_f32; bins];
-    let mut centroid_sum = 0.0_f32;
-    for frame in &active_frames {
-        let centered = center_frame(frame);
-        for (slot, value) in mean.iter_mut().zip(&centered) {
-            *slot += value;
-        }
-        for (slot, value) in square.iter_mut().zip(&centered) {
-            *slot += value * value;
-        }
-        centroid_sum += front.centroid(frame);
-    }
-    let count = active_frames.len() as f32;
-    for slot in &mut mean {
-        *slot /= count;
-    }
-    for slot in &mut square {
-        *slot = (*slot / count).sqrt();
-    }
-    let mut spectral = Vec::with_capacity(bins * 2);
-    spectral.extend(mean);
-    spectral.extend(square);
-    l2_normalize(&mut spectral);
-
-    let f0 = estimate_pitch(&audio.samples)?;
-    let centroid = centroid_sum / count;
-    let zcr = zero_crossing_rate(&audio.samples);
-    // Pitch and spectral shape are separate groups so a different voice
-    // cannot hide behind an almost identical averaged spectrum.
-    let mut prosody = vec![
-        (f0 - 100.0) / 25.0,
-        (centroid - 1_500.0) / 500.0,
-        (zcr - 0.14) / 0.08,
-    ];
-    l2_normalize(&mut prosody);
-    let mut embedding = Vec::with_capacity(spectral.len() + prosody.len());
-    embedding.extend(spectral.iter().copied());
-    embedding.extend(prosody.iter().map(|value| value * 2.0));
-    l2_normalize(&mut embedding);
-    Ok(embedding)
-}
-
-fn estimate_pitch(samples: &[f32]) -> Result<f32, VoiceError> {
-    let frame = 640_usize;
-    let hop = 320_usize;
-    let min_lag = 40_usize;
-    let max_lag = 267_usize;
-    let mut values = Vec::new();
-    let mut start = 0;
-    while start + frame <= samples.len() {
-        let window = &samples[start..start + frame];
-        let rms = (window.iter().map(|sample| sample * sample).sum::<f32>() / frame as f32).sqrt();
-        if rms > 0.01 {
-            let mean = window.iter().sum::<f32>() / frame as f32;
-            let centered: Vec<f32> = window.iter().map(|value| value - mean).collect();
-            let energy: f32 = centered.iter().map(|value| value * value).sum();
-            if energy > 1e-4 {
-                let mut best_lag = 0_usize;
-                let mut best = 0.0_f32;
-                for lag in min_lag..=max_lag.min(frame - 1) {
-                    let mut dot = 0.0_f32;
-                    for index in 0..frame - lag {
-                        dot += centered[index] * centered[index + lag];
-                    }
-                    let norm = (energy
-                        * centered[..frame - lag]
-                            .iter()
-                            .map(|value| value * value)
-                            .sum::<f32>())
-                    .sqrt();
-                    if norm > 1e-6 {
-                        let score = dot / norm;
-                        if score > best {
-                            best = score;
-                            best_lag = lag;
-                        }
-                    }
-                }
-                if best >= 0.35 && best_lag > 0 {
-                    values.push(16_000.0 / best_lag as f32);
-                }
-            }
-        }
-        start += hop;
-    }
-    if values.len() < 3 {
-        return Err(VoiceError::InvalidSpeakerProfile(
-            "no voiced speech found for speaker verification".to_owned(),
-        ));
-    }
-    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    Ok(values[values.len() / 2])
-}
-
-fn zero_crossing_rate(samples: &[f32]) -> f32 {
-    if samples.len() < 2 {
-        return 0.0;
-    }
-    let crossings = samples
-        .windows(2)
-        .filter(|pair| (pair[0] >= 0.0) != (pair[1] >= 0.0))
-        .count();
-    crossings as f32 / (samples.len() - 1) as f32
 }

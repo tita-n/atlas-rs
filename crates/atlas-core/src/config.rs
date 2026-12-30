@@ -21,6 +21,36 @@ pub struct Config {
     pub protocol: ProtocolConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<ProviderConfig>,
+    #[serde(default, skip_serializing_if = "VoiceServiceConfig::is_disabled")]
+    pub voice: VoiceServiceConfig,
+}
+
+/// Configuration for the daemon's live voice worker (microphone and speakers).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VoiceServiceConfig {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_audio_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_target: Option<String>,
+}
+
+impl VoiceServiceConfig {
+    pub fn is_disabled(&self) -> bool {
+        !self.enabled
+            && self.models_dir.is_none()
+            && self.profile_path.is_none()
+            && self.raw_audio_dir.is_none()
+            && self.mic_target.is_none()
+            && self.speaker_target.is_none()
+    }
 }
 
 impl Config {
@@ -87,6 +117,12 @@ impl Config {
         if let Some(provider) = &self.provider {
             provider.validate()?;
         }
+        if let Some(target) = &self.voice.mic_target {
+            validate_voice_target(target, "voice.mic_target")?;
+        }
+        if let Some(target) = &self.voice.speaker_target {
+            validate_voice_target(target, "voice.speaker_target")?;
+        }
         Ok(())
     }
 }
@@ -102,6 +138,7 @@ impl<'de> Deserialize<'de> for Config {
             logging: LoggingConfig,
             protocol: ProtocolConfig,
             provider: Option<ProviderConfig>,
+            voice: VoiceServiceConfig,
         }
 
         let raw = RawConfig::deserialize(deserializer)?;
@@ -109,8 +146,19 @@ impl<'de> Deserialize<'de> for Config {
             logging: raw.logging,
             protocol: raw.protocol,
             provider: raw.provider,
+            voice: raw.voice,
         })
     }
+}
+
+fn validate_voice_target(target: &str, field: &str) -> Result<(), ConfigError> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(|ch| ch.is_control()) {
+        return Err(ConfigError::Invalid {
+            message: format!("{field} must be a short non-empty device target"),
+        });
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

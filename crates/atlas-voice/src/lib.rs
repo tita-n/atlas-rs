@@ -3,7 +3,8 @@
 
 mod audio;
 mod features;
-mod frontend;
+pub mod frontend;
+mod models;
 mod narration;
 mod onboarding;
 mod pipeline;
@@ -19,7 +20,8 @@ pub use audio::{
     MicrophoneSource, NoopDucker, RecordingDucker, VirtualOutput, WavSource, VOICE_SAMPLE_RATE,
 };
 pub use features::{FeatureConfig, LogMel, LogMelStream};
-pub use frontend::{AudioFrontEnd, EchoCanceller, NoiseSuppressor};
+pub use frontend::{AudioFrontEnd, EchoCanceller};
+pub use models::VoiceModelPaths;
 pub use narration::{NarrationFilter, SentenceStreamer};
 pub use onboarding::{
     onboard, test_microphone, MicrophoneTestResult, OnboardingResult, SudoPasswordSink,
@@ -28,12 +30,18 @@ pub use pipeline::{
     AgentChunk, EngineKind, LatencyAccuracy, ScriptedAgent, SessionReport, VoiceAgent, VoiceConfig,
     VoiceEngines, VoiceEvent, VoiceEventKind, VoicePipeline,
 };
-pub use speaker::{CorrectionOutcome, EnrolledSpeaker, SpeakerVerification, VoiceProfile};
-pub use stt::{CloudStt, SpeechToText, TemplateStt, Transcript};
-pub use tts::{CloudTts, EspeakTts, SpeechSynthesizer};
+pub use speaker::{
+    CorrectionOutcome, EnrolledSpeaker, SpeakerEmbedder, SpeakerVerification, VoiceProfile,
+    WeSpeakerEmbedder, WESPEAKER_MODEL_ID,
+};
+pub use stt::{CloudStt, SpeechToText, Transcript, WhisperStt};
+pub use tts::{CloudTts, KokoroTts, SpeechSynthesizer};
 pub use turn::{SmartTurn, TurnConfig, TurnDecision};
 pub use vad::{VadConfig, VadResult, VoiceActivityDetector};
-pub use wake::{train_wake_model, WakeDetector, WakeEvent, WakeModel, WakeTrainingReport};
+pub use wake::{
+    phrase_matches_transcript, train_wake_model, train_wake_model_with_config, WakeDetector,
+    WakeEvent, WakeModel, WakeTrainConfig, WakeTrainingReport,
+};
 
 use thiserror::Error;
 
@@ -49,6 +57,8 @@ pub enum VoiceError {
     Output(String),
     #[error("invalid voice configuration: {0}")]
     InvalidConfig(&'static str),
+    #[error("voice model error: {0}")]
+    Model(String),
     #[error("invalid wake model: {0}")]
     InvalidWakeModel(String),
     #[error("invalid speaker profile: {0}")]
