@@ -5,7 +5,9 @@ use atlas_guard::dangerous_approval::SafeWord;
 use atlas_guard::sudo_password::{SudoPassword, SudoPasswordStore};
 
 use crate::audio::{AudioBuffer, AudioSource};
+use crate::models::VoiceModelPaths;
 use crate::speaker::{SpeakerEmbedder, VoiceProfile};
+use crate::vad::{measure_speech_sample, VadConfig, VoiceActivityDetector};
 use crate::VoiceError;
 
 pub trait SudoPasswordSink {
@@ -76,6 +78,27 @@ pub fn onboard(
         SafeWord::new(safe_word).map_err(|error| VoiceError::Onboarding(error.to_string()))?;
     let password = SudoPassword::new(sudo_password)
         .map_err(|error| VoiceError::Onboarding(error.to_string()))?;
+    let vad_model = VoiceModelPaths::resolve().silero_vad()?;
+    let mut vad = VoiceActivityDetector::new(VadConfig::default(), &vad_model)?;
+    for (index, sample) in samples.iter().enumerate() {
+        let report = measure_speech_sample(sample, &mut vad);
+        println!(
+            "ONBOARD_SAMPLE sample={} overall_rms={:.4} overall_peak={:.4} duration_ms={} speech_ms={} accepted={}",
+            index + 1,
+            report.rms,
+            report.peak,
+            report.duration_ms,
+            report.speech_ms,
+            report.accepts()
+        );
+        if let Some(reason) = report.rejection_reason() {
+            return Err(VoiceError::Onboarding(format!(
+                "sample {} rejected: {}",
+                index + 1,
+                reason
+            )));
+        }
+    }
     let profile = VoiceProfile::enroll(embedder, samples, accent, 0.45)?;
     store
         .store_sudo_password(&password)

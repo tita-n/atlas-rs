@@ -41,7 +41,11 @@ pub use speaker::{
 pub use stt::{CloudStt, SpeechToText, Transcript, WhisperStt};
 pub use tts::{CloudTts, KokoroTts, SpeechSynthesizer};
 pub use turn::{SmartTurn, TurnConfig, TurnDecision};
-pub use vad::{VadConfig, VadResult, VoiceActivityDetector};
+pub use vad::{
+    measure_speech_sample, SpeechSampleReport, VadConfig, VadResult, VoiceActivityDetector,
+    SPEECH_SAMPLE_MIN_DURATION_MS, SPEECH_SAMPLE_MIN_PEAK, SPEECH_SAMPLE_MIN_RMS,
+    SPEECH_SAMPLE_MIN_SPEECH_MS,
+};
 pub use wake::{
     phrase_matches_transcript, train_wake_model, train_wake_model_with_config, WakeDetector,
     WakeEvent, WakeModel, WakeTrainConfig, WakeTrainingReport,

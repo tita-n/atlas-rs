@@ -112,3 +112,73 @@ impl VoiceActivityDetector {
         }
     }
 }
+
+/// Minimum overall level and speech activity required for an onboarding or
+/// verification sample. Silence and room noise fail this gate.
+pub const SPEECH_SAMPLE_MIN_RMS: f32 = 0.01;
+pub const SPEECH_SAMPLE_MIN_PEAK: f32 = 0.03;
+pub const SPEECH_SAMPLE_MIN_DURATION_MS: u64 = 500;
+pub const SPEECH_SAMPLE_MIN_SPEECH_MS: u64 = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpeechSampleReport {
+    pub rms: f32,
+    pub peak: f32,
+    pub duration_ms: u64,
+    pub speech_ms: u64,
+}
+
+impl SpeechSampleReport {
+    pub fn accepts(&self) -> bool {
+        self.rejection_reason().is_none()
+    }
+
+    pub fn rejection_reason(&self) -> Option<String> {
+        let mut reasons = Vec::new();
+        if self.duration_ms < SPEECH_SAMPLE_MIN_DURATION_MS {
+            reasons.push(format!(
+                "it is too short: {:.2} s of audio, need at least {:.2} s",
+                self.duration_ms as f32 / 1000.0,
+                SPEECH_SAMPLE_MIN_DURATION_MS as f32 / 1000.0
+            ));
+        }
+        if self.rms < SPEECH_SAMPLE_MIN_RMS || self.peak < SPEECH_SAMPLE_MIN_PEAK {
+            reasons.push(format!(
+                "it is too quiet: overall level {:.4} (peak {:.4}) is below {:.4} RMS / {:.4} peak",
+                self.rms, self.peak, SPEECH_SAMPLE_MIN_RMS, SPEECH_SAMPLE_MIN_PEAK
+            ));
+        }
+        if self.speech_ms < SPEECH_SAMPLE_MIN_SPEECH_MS {
+            reasons.push(format!(
+                "it has too little speech: only {} ms of speech detected, need at least {} ms",
+                self.speech_ms, SPEECH_SAMPLE_MIN_SPEECH_MS
+            ));
+        }
+        if reasons.is_empty() {
+            None
+        } else {
+            Some(reasons.join("; "))
+        }
+    }
+}
+
+/// Measures overall level, duration, and VAD speech time for a sample.
+pub fn measure_speech_sample(
+    audio: &crate::AudioBuffer,
+    vad: &mut VoiceActivityDetector,
+) -> SpeechSampleReport {
+    vad.reset();
+    let mut speech_samples = 0_usize;
+    for block in audio.samples.chunks(512) {
+        let result = vad.process(block);
+        if result.speech {
+            speech_samples += block.len();
+        }
+    }
+    SpeechSampleReport {
+        rms: audio.rms(),
+        peak: audio.peak(),
+        duration_ms: audio.duration_ms(),
+        speech_ms: (speech_samples as u64 * 1000) / 16_000,
+    }
+}

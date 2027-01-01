@@ -1405,12 +1405,20 @@ Verification: full workspace `cargo fmt --check`, `cargo clippy --all-targets
   cloud speech engine; `EspeakTts` is the local engine. This limitation is
   intentional for an offline proof and must be resolved before field use of
   free-form local voice commands.
-- Speaker check: the profile combines active-frame log-mel spectral mean/std
-  with pitch, spectral centroid, and zero-crossing prosody so a different voice
-  cannot hide behind similar averaged spectra. The default enrolment threshold
-  is 0.45; owner corrections add a positive example, and negative corrections
-  add a negative example that must be beaten by a margin. Rejecting a
-  synthetic impostor at wake prevents listening from starting at all.
+- Speaker check: the profile uses a WeSpeaker ResNet34 embedding centroid with
+  optional positive/negative corrections. Onboarding and live verification use
+  a Silero VAD + overall RMS/peak/duration gate so silence and room noise cannot
+  enrol or verify. The live onboarding threshold is 0.35. Measured with the
+  bundled fixtures and live loopback: owner command scores were 0.8465
+  (`what time is it`), 0.8419 (`turn on the lights`), 0.6806 (`Atlas, stop`),
+  0.5311 (`Hey Atlas`), 0.5288 (`hello`); live owner verify scores were 0.451
+  and 0.766; Kokoro synthetic non-owner was 0.1892, room noise 0.1854, and a
+  cough 0.2308. The interactive live proof measures your owner verify score and
+  the Kokoro synthetic non-owner score against the enrolled profile and fails
+  if 0.35 is not between them. The threshold is low because live echo-cancelled
+  loopback owner audio can drop near 0.45; espeak en-gb synthetic fixtures
+  still overlap the owner range (0.63-0.78), so real non-owner human audio
+  remains a field-test check.
 - Pipeline details: a 600 ms post-wake guard ignores the wake phrase's audio
   tail before listening starts. Barge-in checks only the last 500 ms of speech
   and re-checks every 300 ms while speech continues, so background talk and a

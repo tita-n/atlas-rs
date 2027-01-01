@@ -312,6 +312,7 @@ impl AudioSource for WavSource {
 pub struct MicrophoneSource {
     child: Child,
     stdout: ChildStdout,
+    target: Option<String>,
 }
 
 fn pipewire_target(env_name: &str, default: &str) -> Option<String> {
@@ -331,7 +332,7 @@ impl MicrophoneSource {
 
     pub fn open_target(target: Option<String>) -> Result<Self, VoiceError> {
         let mut command = Command::new("/usr/bin/pw-record");
-        if let Some(target) = target {
+        if let Some(ref target) = target {
             command.arg("--target").arg(target);
         }
         let mut child = command
@@ -358,7 +359,19 @@ impl MicrophoneSource {
             .stdout
             .take()
             .ok_or_else(|| VoiceError::Microphone("microphone pipe is unavailable".to_owned()))?;
-        Ok(Self { child, stdout })
+        Ok(Self {
+            child,
+            stdout,
+            target,
+        })
+    }
+
+    /// Returns the PipeWire source target passed to `pw-record`, or
+    /// "system default" when no target was requested.
+    pub fn target_label(&self) -> String {
+        self.target
+            .clone()
+            .unwrap_or_else(|| "system default".to_owned())
     }
 }
 

@@ -6,12 +6,12 @@ use atlas_keep::KnownSecrets;
 mod common;
 
 use atlas_voice::{
-    onboard, test_microphone, AgentChunk, AudioBuffer, AudioSource, BufferSource, CloudStt,
-    CloudTts, EngineKind, EnrolledSpeaker, FeatureConfig, KokoroTts, LatencyAccuracy, LogMel,
-    NarrationFilter, RecordingDucker, ScriptedAgent, SentenceStreamer, SmartTurn,
-    SpeechSynthesizer, SpeechToText, TurnConfig, TurnDecision, VadConfig, VirtualOutput,
-    VoiceActivityDetector, VoiceAgent, VoiceConfig, VoiceEngines, VoiceEventKind, VoicePipeline,
-    WakeDetector, WakeModel,
+    measure_speech_sample, onboard, test_microphone, AgentChunk, AudioBuffer, AudioSource,
+    BufferSource, CloudStt, CloudTts, EngineKind, EnrolledSpeaker, FeatureConfig, KokoroTts,
+    LatencyAccuracy, LogMel, NarrationFilter, RecordingDucker, ScriptedAgent, SentenceStreamer,
+    SmartTurn, SpeakerVerification, SpeechSynthesizer, SpeechToText, TurnConfig, TurnDecision,
+    VadConfig, VirtualOutput, VoiceActivityDetector, VoiceAgent, VoiceConfig, VoiceEngines,
+    VoiceEventKind, VoicePipeline, VoiceProfile, WakeDetector, WakeModel,
 };
 use common::{embedder, enrolled_speaker, fixture, local_stt, local_tts, models};
 use std::io::{Read, Write};
@@ -666,4 +666,116 @@ fn log_mel_is_finite_and_normalized() {
     assert!(frames.len() > 50);
     assert!(frames[0].iter().all(|value| value.is_finite()));
     assert_eq!(frames[0].len(), 16);
+}
+
+#[test]
+fn silence_and_room_noise_cannot_enrol_or_verify() {
+    let vad_model = models().silero_vad().expect("silero vad");
+    let mut vad = VoiceActivityDetector::new(VadConfig::default(), &vad_model).expect("vad");
+    let embed = embedder();
+    let owner_samples = vec![
+        fixture("enroll_owner_01"),
+        fixture("enroll_owner_02"),
+        fixture("enroll_owner_03"),
+    ];
+    let owner_profile = VoiceProfile::enroll(embed.as_ref(), &owner_samples, "English", 0.35)
+        .expect("owner profile");
+    let mut state = 0x1234_5678_u32;
+    let quiet_noise: Vec<f32> = (0..32_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 8) as f32 / 8_388_608.0 - 1.0) * 0.0018
+        })
+        .collect();
+    let cases = [
+        ("silence", AudioBuffer::silence(2_000)),
+        ("room_noise", fixture("test_neg_noise")),
+        ("quiet_room_noise", AudioBuffer::new_16k(quiet_noise)),
+    ];
+    for (name, audio) in cases {
+        let report = measure_speech_sample(&audio, &mut vad);
+        println!(
+            "SPEECH_GATE {name} rms={:.4} peak={:.4} duration_ms={} speech_ms={} accepted={} reason={:?}",
+            report.rms,
+            report.peak,
+            report.duration_ms,
+            report.speech_ms,
+            report.accepts(),
+            report.rejection_reason()
+        );
+        assert!(!report.accepts(), "{name} must fail the speech gate");
+        assert!(
+            report.rejection_reason().is_some(),
+            "{name} must explain why it was rejected"
+        );
+        let samples = vec![audio.clone(), audio.clone(), audio.clone()];
+        assert!(
+            VoiceProfile::enroll(embed.as_ref(), &samples, "English", 0.35).is_err(),
+            "{name} must not enrol"
+        );
+        assert!(
+            matches!(
+                owner_profile.check(embed.as_ref(), &audio),
+                Err(_) | Ok(SpeakerVerification::Rejected { .. })
+            ),
+            "{name} must not verify as the owner"
+        );
+    }
+}
+
+#[test]
+fn speaker_threshold_has_measured_owner_and_non_owner_scores() {
+    let embed = embedder();
+    let owner_samples = vec![
+        fixture("enroll_owner_01"),
+        fixture("enroll_owner_02"),
+        fixture("enroll_owner_03"),
+    ];
+    let threshold = 0.35_f32;
+    let profile = VoiceProfile::enroll(embed.as_ref(), &owner_samples, "English", threshold)
+        .expect("profile");
+    let mut owner_scores = Vec::new();
+    for name in [
+        "command_what_time",
+        "command_turn_on_lights",
+        "command_hello",
+        "wake_owner",
+        "barge_owner_stop",
+    ] {
+        let score = profile
+            .similarity(embed.as_ref(), &fixture(name))
+            .expect("owner score");
+        println!("SPEAKER_OWNER_SCORE {name} similarity={score:.4}");
+        owner_scores.push(score);
+    }
+    let mut non_owner_scores = Vec::new();
+    for name in [
+        "command_kokoro_impostor",
+        "barge_cough",
+        "test_neg_noise",
+        "wake_impostor",
+        "command_impostor",
+        "barge_background",
+    ] {
+        let score = profile
+            .similarity(embed.as_ref(), &fixture(name))
+            .expect("non-owner score");
+        println!("SPEAKER_NON_OWNER_SCORE {name} similarity={score:.4}");
+        non_owner_scores.push((name, score));
+    }
+    assert!(
+        owner_scores.iter().all(|score| *score >= threshold),
+        "every owner command must pass threshold {threshold}: {owner_scores:?}"
+    );
+    for name in ["command_kokoro_impostor", "barge_cough", "test_neg_noise"] {
+        let score = non_owner_scores
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .expect("score")
+            .1;
+        assert!(
+            score < threshold,
+            "{name} must stay below threshold {threshold}: {score}"
+        );
+    }
 }

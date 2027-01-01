@@ -5,16 +5,17 @@
 //! profile plus a JSON result. `loop` runs the full voice pipeline against the
 //! live microphone and speakers for a bounded time and records every event.
 
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use atlas_keep::KnownSecrets;
 use atlas_voice::{
-    AgentChunk, AudioBuffer, AudioSource, CloudStt, CloudTts, CommandAudioOutput, EnrolledSpeaker,
-    KokoroTts, MicrophoneSource, NoopDucker, VoiceAgent, VoiceConfig, VoiceEngines, VoiceError,
-    VoiceEvent, VoiceEventKind, VoiceModelPaths, VoicePipeline, VoiceProfile, WakeDetector,
-    WakeModel, WeSpeakerEmbedder, WhisperStt,
+    measure_speech_sample, AgentChunk, AudioBuffer, AudioSource, CloudStt, CloudTts,
+    CommandAudioOutput, EnrolledSpeaker, KokoroTts, MicrophoneSource, NoopDucker, VadConfig,
+    VoiceActivityDetector, VoiceAgent, VoiceConfig, VoiceEngines, VoiceError, VoiceEvent,
+    VoiceEventKind, VoiceModelPaths, VoicePipeline, VoiceProfile, WakeDetector, WakeModel,
+    WeSpeakerEmbedder, WhisperStt,
 };
 
 fn main() {
@@ -29,8 +30,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let command = args.first().map(String::as_str).unwrap_or("");
     match command {
         "onboard" => onboard(&args[1..]),
+        "score" => score(&args[1..]),
         "loop" => run_loop(&args[1..]),
-        _ => Err("usage: atlas-voice-live <onboard|loop> [options]".into()),
+        _ => Err("usage: atlas-voice-live <onboard|score|loop> [options]".into()),
     }
 }
 
@@ -61,6 +63,7 @@ struct OnboardArgs {
     threshold: f32,
     samples: usize,
     seconds: f32,
+    timeout: f32,
     auto: bool,
     mic_target: Option<String>,
 }
@@ -84,6 +87,7 @@ fn parse_onboard(args: &[String]) -> Result<OnboardArgs, String> {
         threshold: 0.45,
         samples: 3,
         seconds: 3.0,
+        timeout: 10.0,
         auto: false,
         mic_target: None,
     };
@@ -117,6 +121,11 @@ fn parse_onboard(args: &[String]) -> Result<OnboardArgs, String> {
                     .parse()
                     .map_err(|_| "--seconds must be a number".to_owned())?;
             }
+            "--timeout" => {
+                parsed.timeout = next(&mut index, "--timeout")?
+                    .parse()
+                    .map_err(|_| "--timeout must be a number".to_owned())?;
+            }
             "--auto" => parsed.auto = true,
             "--mic-target" => parsed.mic_target = Some(next(&mut index, "--mic-target")?),
             other => return Err(format!("unknown argument: {other}")),
@@ -129,21 +138,87 @@ fn parse_onboard(args: &[String]) -> Result<OnboardArgs, String> {
     if !(0.5..=20.0).contains(&parsed.seconds) {
         return Err("--seconds must be between 0.5 and 20".to_owned());
     }
+    if !(1.0..=60.0).contains(&parsed.timeout) {
+        return Err("--timeout must be between 1 and 60".to_owned());
+    }
     Ok(parsed)
 }
 
-fn capture(source: &mut dyn AudioSource, seconds: f32) -> Result<AudioBuffer, VoiceError> {
+fn meter_bar(rms: f32) -> String {
+    let db = 20.0 * rms.max(1e-6).log10();
+    let filled = (((db + 60.0) / 60.0).clamp(0.0, 1.0) * 20.0).round() as usize;
+    format!("[{}{}]", "#".repeat(filled), ".".repeat(20 - filled))
+}
+
+struct Capture {
+    audio: AudioBuffer,
+    timed_out: bool,
+}
+
+fn capture_with_meter(
+    source: &mut dyn AudioSource,
+    seconds: f32,
+    timeout: f32,
+    label: &str,
+    show_meter: bool,
+) -> Result<Capture, VoiceError> {
     let target = (seconds * 16_000.0) as usize;
     let mut out = Vec::with_capacity(target);
     let mut block = vec![0.0_f32; 320];
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs_f32(timeout);
+    let mut timed_out = false;
+    let mut last_meter = started;
+    let mut window_sum_sq = 0.0_f32;
+    let mut window_samples = 0_usize;
+    let mut window_peak = 0.0_f32;
+    let mut printed_meter = false;
     while out.len() < target {
+        if Instant::now() >= deadline {
+            timed_out = true;
+            break;
+        }
         let read = source.read_block(&mut block)?;
         if read == 0 {
             break;
         }
         out.extend_from_slice(&block[..read]);
+        for sample in &block[..read] {
+            window_sum_sq += sample * sample;
+            window_samples += 1;
+            window_peak = window_peak.max(sample.abs());
+        }
+        if show_meter && (last_meter.elapsed() >= Duration::from_millis(100) || out.len() >= target)
+        {
+            let meter_rms = (window_sum_sq / window_samples.max(1) as f32).sqrt();
+            let meter_peak = window_peak;
+            window_sum_sq = 0.0;
+            window_samples = 0;
+            window_peak = 0.0;
+            last_meter = Instant::now();
+            printed_meter = true;
+            let elapsed = started.elapsed().as_secs_f32().min(seconds);
+            print!(
+                "\rONBOARD_LEVEL {} rms={:.4} peak={:.4} {} {:.1}/{:.1}s",
+                label,
+                meter_rms,
+                meter_peak,
+                meter_bar(meter_rms),
+                elapsed,
+                seconds
+            );
+            let _ = std::io::stdout().flush();
+        }
     }
-    Ok(trim_silence(&AudioBuffer::new_16k(out)))
+    if printed_meter {
+        println!();
+    }
+    let audio = if show_meter {
+        AudioBuffer::new_16k(out)
+    } else {
+        trim_silence(&AudioBuffer::new_16k(out))
+    };
+    Ok(Capture { audio, timed_out })
 }
 
 fn trim_silence(audio: &AudioBuffer) -> AudioBuffer {
@@ -171,10 +246,18 @@ fn onboard(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let models = VoiceModelPaths::resolve();
     let embedder =
         WeSpeakerEmbedder::from_model(&models.speaker().map_err(|error| error.to_string())?)?;
+    let vad_model = models.silero_vad().map_err(|error| error.to_string())?;
+    let mut vad = VoiceActivityDetector::new(VadConfig::default(), &vad_model)?;
     let mut source = match &parsed.mic_target {
         Some(target) => MicrophoneSource::open_target(parse_target(target))?,
         None => MicrophoneSource::open()?,
     };
+    let input_label = source.target_label();
+    println!(
+        "ONBOARD_INPUT target={} format=16000Hz mono s16 (override with ATLAS_VOICE_MIC_TARGET or --mic-target)",
+        input_label
+    );
+    let _ = std::io::stdout().flush();
     let prompts = [
         "Please say: Atlas, this is my voice.",
         "Please say: Remember my voice for tomorrow morning.",
@@ -185,32 +268,120 @@ fn onboard(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(dir) = &parsed.record_dir {
         std::fs::create_dir_all(dir)?;
     }
-    let _ = capture(&mut source, 0.4);
+    let _ = capture_with_meter(&mut source, 0.4, parsed.timeout, "warmup", false);
     let mut samples = Vec::with_capacity(parsed.samples);
     let mut rms_values = Vec::new();
     let mut peak_values = Vec::new();
+    let mut sample_reports = Vec::new();
     for index in 0..parsed.samples {
         let prompt = prompts[index % prompts.len()];
         println!("ONBOARD_PROMPT sample={} text=\"{}\"", index + 1, prompt);
-        let _ = std::io::stdout().flush();
         if !parsed.auto {
-            let mut line = String::new();
-            std::io::stdin().lock().read_line(&mut line)?;
-        } else {
+            println!(
+                "ONBOARD_LISTEN sample={} speak now for {:.1}s input={}",
+                index + 1,
+                parsed.seconds,
+                input_label
+            );
+        }
+        let _ = std::io::stdout().flush();
+        if parsed.auto {
             std::thread::sleep(Duration::from_millis(120));
         }
-        let sample = capture(&mut source, parsed.seconds)?;
-        if sample.duration_ms() < 500 || sample.rms() < 0.003 {
-            return Err(format!(
-                "sample {} is too quiet or too short (rms {:.4}, {} ms)",
+        let label = format!("sample={}", index + 1);
+        let captured = capture_with_meter(
+            &mut source,
+            parsed.seconds,
+            parsed.timeout,
+            &label,
+            !parsed.auto,
+        )?;
+        if captured.timed_out {
+            let received = captured.audio.duration_ms();
+            println!(
+                "ONBOARD_TIMEOUT sample={} input={} waited={:.1}s received={}ms of {}ms; check the microphone link and speak again",
                 index + 1,
-                sample.rms(),
-                sample.duration_ms()
+                input_label,
+                parsed.timeout,
+                received,
+                (parsed.seconds * 1000.0) as u64
+            );
+            return Err(format!(
+                "onboarding timed out waiting for sample {} from input {} after {:.1}s",
+                index + 1,
+                input_label,
+                parsed.timeout
             )
             .into());
         }
-        rms_values.push(sample.rms());
-        peak_values.push(sample.peak());
+        let overall_rms = captured.audio.rms();
+        let overall_peak = captured.audio.peak();
+        let captured_ms = captured.audio.duration_ms();
+        let sample = if parsed.auto {
+            captured.audio
+        } else {
+            trim_silence(&captured.audio)
+        };
+        let report = measure_speech_sample(&sample, &mut vad);
+        println!(
+            "ONBOARD_SAMPLE sample={} overall_rms={:.4} overall_peak={:.4} captured_ms={} speech_rms={:.4} speech_peak={:.4} duration_ms={} speech_ms={} accepted={}",
+            index + 1,
+            overall_rms,
+            overall_peak,
+            captured_ms,
+            report.rms,
+            report.peak,
+            report.duration_ms,
+            report.speech_ms,
+            report.accepts()
+        );
+        println!(
+            "ONBOARD_HEARD sample={}: recorded {:.1}s and detected {:.1}s of speech; overall level {:.4}, peak {:.4}.",
+            index + 1,
+            captured_ms as f32 / 1000.0,
+            report.speech_ms as f32 / 1000.0,
+            overall_rms,
+            overall_peak
+        );
+        if let Some(reason) = report.rejection_reason() {
+            println!(
+                "ONBOARD_REJECT sample={} input={} reason=\"{}\" rms={:.4} peak={:.4} duration_ms={} speech_ms={}",
+                index + 1,
+                input_label,
+                reason,
+                overall_rms,
+                overall_peak,
+                captured_ms,
+                report.speech_ms
+            );
+            println!(
+                "ONBOARD_HEARD sample={}: rejected because {}. Silence and room noise cannot enrol a voice.",
+                index + 1,
+                reason
+            );
+            if !parsed.auto {
+                println!(
+                    "ONBOARD_TIMEOUT sample={} input={} no usable speech within {:.1}s: {}",
+                    index + 1,
+                    input_label,
+                    parsed.seconds,
+                    reason
+                );
+            }
+            return Err(format!("sample {} rejected: {}", index + 1, reason).into());
+        }
+        rms_values.push(report.rms);
+        peak_values.push(report.peak);
+        sample_reports.push(serde_json::json!({
+            "rms": report.rms,
+            "peak": report.peak,
+            "duration_ms": report.duration_ms,
+            "speech_ms": report.speech_ms,
+            "overall_rms": overall_rms,
+            "overall_peak": overall_peak,
+            "captured_ms": captured_ms,
+            "accepted": report.accepts(),
+        }));
         if let Some(dir) = &parsed.record_dir {
             sample.write_wav_file(&dir.join(format!("onboard_sample_{:02}.wav", index + 1)))?;
         }
@@ -233,6 +404,16 @@ fn onboard(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         samples: samples.iter().map(|sample| sample.samples.len()).sum(),
     };
     let profile = VoiceProfile::enroll(&embedder, &samples, &parsed.accent, parsed.threshold)?;
+    let mut owner_similarities = Vec::new();
+    for (index, sample) in samples.iter().enumerate() {
+        let similarity = profile.similarity(&embedder, sample)?;
+        println!(
+            "ONBOARD_OWNER_SCORE sample={} similarity={:.4}",
+            index + 1,
+            similarity
+        );
+        owner_similarities.push(similarity);
+    }
     if let Some(parent) = parsed.profile.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -242,19 +423,105 @@ fn onboard(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         profile.clone(),
     )?;
     println!("ONBOARD_VERIFY_PROMPT text=\"Please say: This is my own voice speaking.\"");
-    let _ = std::io::stdout().flush();
     if !parsed.auto {
-        let mut line = String::new();
-        std::io::stdin().lock().read_line(&mut line)?;
-    } else {
+        println!(
+            "ONBOARD_LISTEN sample=verify speak now for {:.1}s input={}",
+            parsed.seconds, input_label
+        );
+    }
+    let _ = std::io::stdout().flush();
+    if parsed.auto {
         std::thread::sleep(Duration::from_millis(120));
     }
-    let verify_sample = capture(&mut source, parsed.seconds)?;
+    let captured_verify = capture_with_meter(
+        &mut source,
+        parsed.seconds,
+        parsed.timeout,
+        "verify",
+        !parsed.auto,
+    )?;
+    if captured_verify.timed_out {
+        println!(
+            "ONBOARD_TIMEOUT sample=verify input={} waited={:.1}s received={}ms of {}ms; check the microphone link and speak again",
+            input_label,
+            parsed.timeout,
+            captured_verify.audio.duration_ms(),
+            (parsed.seconds * 1000.0) as u64
+        );
+        return Err(format!(
+            "onboarding timed out waiting for the verify sample from input {} after {:.1}s",
+            input_label, parsed.timeout
+        )
+        .into());
+    }
+    let verify_overall_rms = captured_verify.audio.rms();
+    let verify_overall_peak = captured_verify.audio.peak();
+    let verify_captured_ms = captured_verify.audio.duration_ms();
+    let verify_sample = if parsed.auto {
+        captured_verify.audio
+    } else {
+        trim_silence(&captured_verify.audio)
+    };
+    let verify_report = measure_speech_sample(&verify_sample, &mut vad);
+    println!(
+        "ONBOARD_SAMPLE sample=verify overall_rms={:.4} overall_peak={:.4} captured_ms={} speech_rms={:.4} speech_peak={:.4} duration_ms={} speech_ms={} accepted={}",
+        verify_overall_rms,
+        verify_overall_peak,
+        verify_captured_ms,
+        verify_report.rms,
+        verify_report.peak,
+        verify_report.duration_ms,
+        verify_report.speech_ms,
+        verify_report.accepts()
+    );
+    println!(
+        "ONBOARD_HEARD sample=verify: recorded {:.1}s and detected {:.1}s of speech; overall level {:.4}, peak {:.4}.",
+        verify_captured_ms as f32 / 1000.0,
+        verify_report.speech_ms as f32 / 1000.0,
+        verify_overall_rms,
+        verify_overall_peak
+    );
+    if let Some(reason) = verify_report.rejection_reason() {
+        println!(
+            "ONBOARD_REJECT sample=verify input={} reason=\"{}\" rms={:.4} peak={:.4} duration_ms={} speech_ms={}",
+            input_label,
+            reason,
+            verify_overall_rms,
+            verify_overall_peak,
+            verify_captured_ms,
+            verify_report.speech_ms
+        );
+        println!(
+            "ONBOARD_HEARD sample=verify: rejected because {}. Silence and room noise cannot verify a voice.",
+            reason
+        );
+        if !parsed.auto {
+            println!(
+                "ONBOARD_TIMEOUT sample=verify input={} no usable speech within {:.1}s: {}",
+                input_label, parsed.seconds, reason
+            );
+        }
+        return Err(format!("verify sample rejected: {}", reason).into());
+    }
     if let Some(dir) = &parsed.record_dir {
         verify_sample.write_wav_file(&dir.join("onboard_verify.wav"))?;
     }
     let verification = enrolled.check(&verify_sample)?;
     let similarity = profile.similarity(&embedder, &verify_sample)?;
+    let verdict = if verification.is_owner() {
+        format!(
+            "accepted as the owner: similarity {:.3} is at or above the {:.2} threshold",
+            similarity,
+            profile.threshold()
+        )
+    } else {
+        format!(
+            "rejected because similarity {:.3} is below the {:.2} threshold",
+            similarity,
+            profile.threshold()
+        )
+    };
+    println!("ONBOARD_HEARD sample=verify: {verdict}.");
     if let Some(dir) = &parsed.record_dir {
         // Save the recorded microphone samples and the result next to each other.
         verify_sample.write_wav_file(&dir.join("onboard_verify.wav"))?;
@@ -274,6 +541,18 @@ fn onboard(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         },
         "rms": rms_values,
         "peak": peak_values,
+        "samples": sample_reports,
+        "owner_similarities": owner_similarities,
+        "verify_sample": {
+            "rms": verify_report.rms,
+            "peak": verify_report.peak,
+            "duration_ms": verify_report.duration_ms,
+            "speech_ms": verify_report.speech_ms,
+            "overall_rms": verify_overall_rms,
+            "overall_peak": verify_overall_peak,
+            "captured_ms": verify_captured_ms,
+            "accepted": verify_report.accepts(),
+        },
         "verify_similarity": similarity,
         "verify_owner": verification.is_owner(),
     });
@@ -293,6 +572,49 @@ fn onboard(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err(
             "live owner verification failed; try again in a quieter place or with more samples"
                 .into(),
+        );
+    }
+    Ok(())
+}
+
+fn score(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut profile_path = default_profile_path();
+    let mut wavs = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--profile" => {
+                index += 1;
+                profile_path = PathBuf::from(
+                    args.get(index)
+                        .ok_or_else(|| "--profile requires a value".to_owned())?,
+                );
+            }
+            other => wavs.push(PathBuf::from(other)),
+        }
+        index += 1;
+    }
+    if wavs.is_empty() {
+        return Err("usage: atlas-voice-live score --profile <profile.json> <wav>...".into());
+    }
+    let models = VoiceModelPaths::resolve();
+    let embedder =
+        WeSpeakerEmbedder::from_model(&models.speaker().map_err(|error| error.to_string())?)?;
+    let profile = VoiceProfile::load(&profile_path)?;
+    for wav in wavs {
+        let audio = AudioBuffer::read_wav_file(&wav)?;
+        let similarity = profile.similarity(&embedder, &audio)?;
+        let verdict = if similarity >= profile.threshold() {
+            "owner"
+        } else {
+            "rejected"
+        };
+        println!(
+            "SPEAKER_SCORE wav={} similarity={:.4} threshold={:.2} verdict={}",
+            wav.display(),
+            similarity,
+            profile.threshold(),
+            verdict
         );
     }
     Ok(())

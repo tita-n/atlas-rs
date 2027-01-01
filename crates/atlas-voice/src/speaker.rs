@@ -11,6 +11,8 @@ use sherpa_onnx::{SpeakerEmbeddingExtractor, SpeakerEmbeddingExtractorConfig};
 
 use crate::audio::AudioBuffer;
 use crate::features::{cosine_similarity, l2_normalize};
+use crate::models::VoiceModelPaths;
+use crate::vad::{measure_speech_sample, VadConfig, VoiceActivityDetector};
 use crate::VoiceError;
 
 pub const WESPEAKER_MODEL_ID: &str = "wespeaker_en_voxceleb_resnet34_LM";
@@ -138,6 +140,18 @@ impl VoiceProfile {
             return Err(VoiceError::InvalidSpeakerProfile(
                 "threshold must be between 0.3 and 0.99".to_owned(),
             ));
+        }
+        let vad_model = VoiceModelPaths::resolve().silero_vad()?;
+        let mut vad = VoiceActivityDetector::new(VadConfig::default(), &vad_model)?;
+        for (index, sample) in samples.iter().enumerate() {
+            let report = measure_speech_sample(sample, &mut vad);
+            if let Some(reason) = report.rejection_reason() {
+                return Err(VoiceError::Onboarding(format!(
+                    "sample {} rejected: {}",
+                    index + 1,
+                    reason
+                )));
+            }
         }
         let embeddings = samples
             .iter()

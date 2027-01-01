@@ -271,6 +271,74 @@ def read_transcript(wav: Path) -> str:
     return match.group(1).strip()
 
 
+def speaker_score(profile: Path, wav: Path) -> float:
+    live = ROOT / "target" / "release" / "atlas-voice-live"
+    result = run_checked(
+        [str(live), "score", "--profile", str(profile), str(wav)]
+    )
+    match = re.search(r"SPEAKER_SCORE .*similarity=([0-9.]+)", result.stdout)
+    if not match:
+        raise RuntimeError(f"speaker score returned no score: {result.stdout[-500:]}")
+    return float(match.group(1))
+
+
+def wait_for_events(
+    since: str,
+    baseline: int,
+    timeout: float,
+    predicate,
+) -> tuple[list[dict], list[dict]]:
+    deadline = time.monotonic() + timeout
+    events: list[dict] = []
+    while time.monotonic() < deadline:
+        events = artifact_events(since)
+        fresh = events[baseline:]
+        if predicate(fresh):
+            return events, fresh
+        time.sleep(0.1)
+    events = artifact_events(since)
+    return events, events[baseline:]
+
+
+def plain_event(event: dict) -> str | None:
+    kind = event.get("kind")
+    text = event.get("text")
+    score = event.get("score")
+    if kind == "wake":
+        if isinstance(score, (int, float)):
+            return f"Heard the wake phrase (wake score {score:.3f})."
+        return "Heard the wake phrase."
+    if kind == "wake_rejected":
+        return "Heard a possible wake phrase, but speech recognition rejected it."
+    if kind == "speaker_rejected":
+        return "Heard speech, but rejected it because the voice did not match the enrolled owner."
+    if kind == "transcript":
+        return f'Heard the command: "{text}".'
+    if kind == "sentence_spoken":
+        return f'Atlas started speaking: "{text}".'
+    if kind == "speech_finished":
+        return "Atlas finished speaking."
+    if kind == "stop":
+        return "Heard the stop phrase. Playback stopped and the task was cancelled."
+    if kind == "barge_in":
+        return "Heard the owner interrupt, so Atlas stopped speaking."
+    if kind == "unrecognized_speech":
+        return "Heard speech, but speech recognition could not make a command from it."
+    return None
+
+
+def log_event_words(events: list[dict]) -> None:
+    seen: set[tuple] = set()
+    for event in events:
+        key = (event.get("kind"), event.get("text"), event.get("ms"))
+        if key in seen:
+            continue
+        seen.add(key)
+        sentence = plain_event(event)
+        if sentence:
+            log(sentence)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
@@ -350,6 +418,40 @@ def main() -> int:
         command_wav,
     )
     synth(tts, "Atlas, stop.", stop_wav)
+
+    threshold = float(onboarding.get("threshold", 0.35))
+    speaker_threshold_justified = True
+    if interactive:
+        owner_wav = out_dir / "owner" / "onboard_verify.wav"
+        owner_score = (
+            speaker_score(args.profile, owner_wav)
+            if owner_wav.is_file()
+            else float(onboarding.get("verify_similarity", 0.0))
+        )
+        synthetic_score = speaker_score(args.profile, command_wav)
+        log(
+            "speaker threshold check: measured owner similarity "
+            f"{owner_score:.3f}, synthetic non-owner similarity {synthetic_score:.3f}, "
+            f"threshold {threshold:.2f}"
+        )
+        result["speaker_threshold"] = {
+            "owner_similarity": owner_score,
+            "synthetic_non_owner_similarity": synthetic_score,
+            "threshold": threshold,
+            "justified": owner_score >= threshold and synthetic_score < threshold,
+        }
+        if owner_score < threshold:
+            raise RuntimeError(
+                f"Measured owner similarity {owner_score:.3f} is below threshold {threshold:.2f}; "
+                "the threshold is too high for your microphone."
+            )
+        if synthetic_score >= threshold:
+            raise RuntimeError(
+                f"Measured synthetic non-owner similarity {synthetic_score:.3f} is not below "
+                f"threshold {threshold:.2f}; the threshold is too low."
+            )
+        speaker_threshold_justified = True
+
     monitor_wav = out_dir / "daemon-monitor.wav"
     monitor = subprocess.Popen(
         [
@@ -371,49 +473,172 @@ def main() -> int:
         text=True,
     )
     events: list[dict] = []
+    stop_latency = None
+    synthetic_rejected = False
+    synthetic_no_command = False
+    quiet_ok = False
+    user_wake = False
     try:
         time.sleep(0.8)
         if monitor.poll() is not None:
-            raise RuntimeError(f"speaker monitor failed to start: {monitor.stderr.read() if monitor.stderr else ''}")
-        log("playing wake phrase through the real speaker")
-        ran = play_wav(wake_wav)
-        ran.wait(timeout=20)
-        deadline = time.monotonic() + 12
-        while time.monotonic() < deadline:
+            raise RuntimeError(
+                f"speaker monitor failed to start: {monitor.stderr.read() if monitor.stderr else ''}"
+            )
+        if interactive:
+            log("checking that a synthetic voice is rejected by the enrolled owner check")
+            baseline = len(artifact_events(since))
+            ran = play_wav(wake_wav)
+            ran.wait(timeout=20)
+            time.sleep(0.4)
+            ran = play_wav(command_wav)
+            ran.wait(timeout=20)
+            events, fresh = wait_for_events(
+                since, baseline, 4.0, lambda items: has_kind(items, "speaker_rejected")
+            )
+            log_event_words(fresh)
+            synthetic_rejected = has_kind(fresh, "speaker_rejected")
+            synthetic_no_command = not has_kind(fresh, "transcript") and not has_kind(
+                fresh, "sentence_spoken"
+            )
+            if not synthetic_rejected:
+                raise RuntimeError(
+                    "synthetic voice check failed: the synthetic voice was not rejected"
+                )
+            if not synthetic_no_command:
+                raise RuntimeError(
+                    "synthetic voice check failed: the synthetic voice started a command"
+                )
+            log(
+                "Heard the synthetic voice. Rejected it because it is not your enrolled voice; "
+                "no command ran."
+            )
+            time.sleep(1.0)
+
+            baseline = len(artifact_events(since))
+            log('PROMPT: say "Hey Atlas." now')
+            events, fresh = wait_for_events(
+                since,
+                baseline,
+                12.0,
+                lambda items: has_kind(items, "wake") or has_kind(items, "wake_rejected"),
+            )
+            log_event_words(fresh)
+            if not has_kind(fresh, "wake"):
+                raise RuntimeError(
+                    "Did not hear the wake phrase before the timeout. Say it again clearly."
+                )
+            user_wake = True
+            time.sleep(0.8)
+
+            baseline = len(artifact_events(since))
+            log('PROMPT: say "What time is it?" now')
+            events, fresh = wait_for_events(
+                since,
+                baseline,
+                20.0,
+                lambda items: has_kind(items, "transcript")
+                or has_kind(items, "speaker_rejected"),
+            )
+            log_event_words(fresh)
+            if has_kind(fresh, "speaker_rejected") and not has_kind(fresh, "transcript"):
+                raise RuntimeError(
+                    "Heard your speech, but rejected it because the voice did not match the "
+                    "enrolled owner; no command ran."
+                )
+            if not has_kind(fresh, "transcript"):
+                raise RuntimeError(
+                    "Did not hear a command before the timeout. Say the command again clearly."
+                )
+            baseline = len(artifact_events(since))
+            events, fresh = wait_for_events(
+                since,
+                baseline,
+                20.0,
+                lambda items: has_kind(items, "sentence_spoken")
+                or has_kind(items, "speaker_rejected"),
+            )
+            log_event_words(fresh)
+            if has_kind(fresh, "speaker_rejected") and not has_kind(fresh, "sentence_spoken"):
+                raise RuntimeError(
+                    "Heard your command, but rejected it because the voice did not match the "
+                    "enrolled owner; the reply did not start."
+                )
+            if not has_kind(fresh, "sentence_spoken"):
+                raise RuntimeError(
+                    "Heard the command, but the reply did not start speaking before the timeout."
+                )
+            time.sleep(0.6)
+
+            baseline = len(artifact_events(since))
+            log('PROMPT: say "Atlas, stop." now')
+            events, fresh = wait_for_events(
+                since, baseline, 10.0, lambda items: has_kind(items, "stop")
+            )
+            log_event_words(fresh)
+            if not has_kind(fresh, "stop"):
+                raise RuntimeError(
+                    "Did not hear the stop phrase before the timeout. Say it again clearly."
+                )
+            log("Interactive mode does not measure stop latency from phrase end; stop was heard.")
+            time.sleep(0.8)
+
+            baseline = len(artifact_events(since))
+            log("PROMPT: stay quiet or talk about other things for 5 seconds")
+            time.sleep(5.0)
             events = artifact_events(since)
-            if has_kind(events, "wake") or has_kind(events, "wake_rejected"):
-                break
-            time.sleep(0.25)
-        if not has_kind(events, "wake"):
-            raise RuntimeError(f"wake event not observed; events={events}")
-        log("wake event observed; playing command through the real speaker")
-        time.sleep(0.7)
-        ran = play_wav(command_wav)
-        ran.wait(timeout=20)
-        deadline = time.monotonic() + 25
-        while time.monotonic() < deadline:
-            events = artifact_events(since)
-            if has_kind(events, "transcript") and has_kind(events, "sentence_spoken"):
-                break
-            time.sleep(0.25)
-        if not has_kind(events, "sentence_spoken"):
-            raise RuntimeError(f"reply did not start speaking; events={events}")
-        time.sleep(0.6)
-        log("reply is speaking; playing the stop phrase through the real speaker")
-        stop_play = play_wav(stop_wav)
-        stop_play.wait(timeout=20)
-        stop_play_end = time.monotonic()
-        stop_deadline = stop_play_end + 4.0
-        stop_latency = None
-        while time.monotonic() < stop_deadline:
-            events = artifact_events(since)
-            if has_kind(events, "stop"):
-                stop_latency = time.monotonic() - stop_play_end
-                break
-            time.sleep(0.05)
-        result["stop_latency_seconds_after_phrase_end"] = stop_latency
-        log(f"stop latency after phrase end: {stop_latency}")
-        time.sleep(0.8)
+            fresh = events[baseline:]
+            log_event_words(fresh)
+            bad = [
+                event
+                for event in fresh
+                if event.get("kind") in ("wake", "transcript", "stop")
+            ]
+            if bad:
+                raise RuntimeError(
+                    "Quiet/other talk check failed: heard a wake word, command, or stop that "
+                    "should not have been accepted."
+                )
+            quiet_ok = True
+            log("Quiet/other talk check: no wake word, command, or stop was accepted.")
+        else:
+            log("playing wake phrase through the real speaker")
+            ran = play_wav(wake_wav)
+            ran.wait(timeout=20)
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                events = artifact_events(since)
+                if has_kind(events, "wake") or has_kind(events, "wake_rejected"):
+                    break
+                time.sleep(0.25)
+            if not has_kind(events, "wake"):
+                raise RuntimeError(f"wake event not observed; events={events}")
+            log("wake event observed; playing command through the real speaker")
+            time.sleep(0.7)
+            ran = play_wav(command_wav)
+            ran.wait(timeout=20)
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline:
+                events = artifact_events(since)
+                if has_kind(events, "transcript") and has_kind(events, "sentence_spoken"):
+                    break
+                time.sleep(0.25)
+            if not has_kind(events, "sentence_spoken"):
+                raise RuntimeError(f"reply did not start speaking; events={events}")
+            time.sleep(0.6)
+            log("reply is speaking; playing the stop phrase through the real speaker")
+            stop_play = play_wav(stop_wav)
+            stop_play.wait(timeout=20)
+            stop_play_end = time.monotonic()
+            stop_deadline = stop_play_end + 4.0
+            while time.monotonic() < stop_deadline:
+                events = artifact_events(since)
+                if has_kind(events, "stop"):
+                    stop_latency = time.monotonic() - stop_play_end
+                    break
+                time.sleep(0.05)
+            result["stop_latency_seconds_after_phrase_end"] = stop_latency
+            log(f"stop latency after phrase end: {stop_latency}")
+            time.sleep(0.8)
     finally:
         if monitor.poll() is None:
             monitor.send_signal(signal.SIGINT)
@@ -430,11 +655,15 @@ def main() -> int:
     transcript = first_text(events, "transcript")
     spoken = first_text(events, "sentence_spoken")
     if not transcript or "time" not in transcript.lower():
-        raise RuntimeError(f"command transcript did not contain 'time': {transcript!r}; events={events}")
+        raise RuntimeError(
+            f"command transcript did not contain 'time': {transcript!r}; events={events}"
+        )
     if not spoken:
         raise RuntimeError(f"no spoken sentence in daemon events: {events}")
     result["transcript"] = transcript
     result["spoken_sentence"] = spoken
+    log(f'Heard and recognized the command: "{transcript}".')
+    log(f'Atlas replied: "{spoken}".')
     if not monitor_wav.is_file() or monitor_wav.stat().st_size < 4096:
         raise RuntimeError("speaker monitor recording is missing or empty")
     monitor_transcript = read_transcript(monitor_wav)
@@ -444,20 +673,38 @@ def main() -> int:
         raise RuntimeError(
             f"speaker monitor transcript did not contain the reply: {monitor_transcript!r}"
         )
-    stop_latency = result.get("stop_latency_seconds_after_phrase_end")
-    result["checks"] = {
-        "onboarding_ok": bool(onboarding.get("ok")),
-        "mic_test_passed": bool(onboarding.get("microphone", {}).get("passed")),
-        "pipewire_mic_and_speaker_linked": True,
-        "daemon_active": result["daemon_active"] == "active",
-        "voice_worker_started": bool(worker),
-        "wake_observed": has_kind(events, "wake"),
-        "transcript_contains_time": "time" in transcript.lower(),
-        "reply_spoken_by_daemon": bool(spoken),
-        "reply_heard_on_speaker_monitor": True,
-        "stop_observed": has_kind(events, "stop"),
-        "stop_latency_under_half_second": stop_latency is not None and stop_latency < 0.5,
-    }
+    if interactive:
+        result["stop_latency_seconds_after_phrase_end"] = None
+        result["checks"] = {
+            "onboarding_ok": bool(onboarding.get("ok")),
+            "mic_test_passed": bool(onboarding.get("microphone", {}).get("passed")),
+            "pipewire_mic_and_speaker_linked": True,
+            "daemon_active": result["daemon_active"] == "active",
+            "voice_worker_started": bool(worker),
+            "speaker_threshold_justified": speaker_threshold_justified,
+            "synthetic_voice_rejected": synthetic_rejected,
+            "synthetic_voice_ran_no_command": synthetic_no_command,
+            "wake_observed": user_wake,
+            "transcript_contains_time": "time" in transcript.lower(),
+            "reply_spoken_by_daemon": bool(spoken),
+            "reply_heard_on_speaker_monitor": True,
+            "stop_observed": has_kind(events, "stop"),
+            "quiet_period_clean": quiet_ok,
+        }
+    else:
+        result["checks"] = {
+            "onboarding_ok": bool(onboarding.get("ok")),
+            "mic_test_passed": bool(onboarding.get("microphone", {}).get("passed")),
+            "pipewire_mic_and_speaker_linked": True,
+            "daemon_active": result["daemon_active"] == "active",
+            "voice_worker_started": bool(worker),
+            "wake_observed": has_kind(events, "wake"),
+            "transcript_contains_time": "time" in transcript.lower(),
+            "reply_spoken_by_daemon": bool(spoken),
+            "reply_heard_on_speaker_monitor": True,
+            "stop_observed": has_kind(events, "stop"),
+            "stop_latency_under_half_second": stop_latency is not None and stop_latency < 0.5,
+        }
     result["passed"] = all(result["checks"].values())
     proof_path = out_dir / "live-proof.json"
     proof_path.write_text(json.dumps(result, indent=2))
@@ -467,7 +714,6 @@ def main() -> int:
         return 1
     print("PHASE6_LIVE_PROOF_PASS")
     return 0
-
 
 if __name__ == "__main__":
     try:
