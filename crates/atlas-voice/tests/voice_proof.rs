@@ -198,10 +198,18 @@ fn recorded_wav_voice_proof_metrics() {
         .run_session(&mut source, &mut guard_agent)
         .expect("impostor session");
     assert!(guard_report.transcripts.is_empty());
+    assert!(
+        guard_agent.prompts().is_empty(),
+        "impostor command must not reach the agent"
+    );
     assert!(guard_report
         .events
         .iter()
         .any(|event| matches!(event.kind, VoiceEventKind::SpeakerRejected)));
+    assert!(!guard_report
+        .events
+        .iter()
+        .any(|event| matches!(event.kind, VoiceEventKind::Transcript { .. })));
     println!("PHASE6_IMPOSTOR_REJECTED=true");
 
     // Barge-in: background talk and a cough are rejected; the owner saying

@@ -15,7 +15,7 @@ use atlas_keep::KnownSecrets;
 use crate::audio::{AudioBuffer, AudioDucker, AudioOutput, AudioSource};
 use crate::models::VoiceModelPaths;
 use crate::narration::{NarrationFilter, SentenceStreamer};
-use crate::speaker::EnrolledSpeaker;
+use crate::speaker::{EnrolledSpeaker, SpeakerVerification};
 use crate::stt::{SpeechToText, Transcript};
 use crate::tts::SpeechSynthesizer;
 use crate::turn::{SmartTurn, TurnConfig, TurnDecision};
@@ -418,9 +418,9 @@ impl VoicePipeline {
         let models = VoiceModelPaths::new(config.models_dir.clone());
         let vad_model = models.silero_vad()?;
         let turn = SmartTurn::new(config.turn, &models.smart_turn()?)?;
-        let mut stop = WakeDetector::new(WakeModel::load(&models.stop_model()?)?, None)?;
+        let mut stop = WakeDetector::new(WakeModel::load(&models.stop_model()?)?, Some(0.88))?;
         stop.set_required_hits(1);
-        stop.set_cooldown_ms(250);
+        stop.set_cooldown_ms(1_600);
         let barge_vad = VoiceActivityDetector::new(VadConfig::default(), &vad_model)?;
         let mut state = AssistantStateMachine::new(AssistantState::Idle);
         if config.muted {
@@ -812,12 +812,7 @@ impl VoicePipeline {
             self.push_ring(&clean);
             let state_now = self.state.current();
             let stop_events = self.stop.push(&clean, at_ms);
-            if !stop_events.is_empty()
-                && matches!(
-                    state_now,
-                    AssistantState::Thinking | AssistantState::Speaking | AssistantState::Acting
-                )
-            {
+            if !stop_events.is_empty() && state_now != AssistantState::Offline {
                 let stop_audio = AudioBuffer::new_16k(self.ring.iter().copied().collect());
                 let owner = matches!(
                     self.speaker.check(&trim_silence(stop_audio.clone())),
@@ -834,6 +829,9 @@ impl VoicePipeline {
                         at_ms,
                         kind: VoiceEventKind::Stop,
                     });
+                    // Keep the rest of the stop phrase from immediately waking.
+                    self.wake.reset();
+                    self.wake_guard_ms = 1_000;
                     self.transition(AssistantState::Idle, at_ms, &mut report)?;
                     self.sync_ducker(&mut report)?;
                     at_ms += BLOCK_MS;
@@ -842,6 +840,38 @@ impl VoicePipeline {
             }
             match state_now {
                 AssistantState::Idle => {
+                    if at_ms > 0 && at_ms % 1600 == 0 && self.wake_guard_ms == 0 && !source_done {
+                        let sample_audio = AudioBuffer::new_16k(self.ring_tail(24_000));
+                        let energy = sample_audio
+                            .samples
+                            .iter()
+                            .map(|sample| sample * sample)
+                            .sum::<f32>()
+                            / sample_audio.samples.len().max(1) as f32;
+                        if energy > 1e-6 {
+                            if let Ok(verification) =
+                                self.speaker.check(&trim_silence(sample_audio))
+                            {
+                                let rejected = match verification {
+                                    SpeakerVerification::Rejected { .. } => true,
+                                    SpeakerVerification::VerifiedOwner { similarity } => {
+                                        similarity < 0.60
+                                    }
+                                };
+                                if rejected {
+                                    report.events.push(VoiceEvent {
+                                        at_ms,
+                                        kind: VoiceEventKind::SpeakerRejected,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if self.wake_guard_ms > 0 {
+                        self.wake_guard_ms = self.wake_guard_ms.saturating_sub(BLOCK_MS);
+                        at_ms += BLOCK_MS;
+                        continue;
+                    }
                     let events = self.wake.push(&clean, at_ms);
                     if let Some(event) = events.into_iter().next() {
                         let wake_audio = AudioBuffer::new_16k(self.ring.iter().copied().collect());
@@ -861,7 +891,7 @@ impl VoicePipeline {
                                     kind: VoiceEventKind::Wake { score: event.score },
                                 });
                                 self.ring.clear();
-                                self.wake_guard_ms = 600;
+                                self.wake_guard_ms = 400;
                                 self.transition(AssistantState::Listening, at_ms, &mut report)?;
                                 self.listening = Some(ListeningState::new(&self.vad_model)?);
                             } else {
@@ -876,7 +906,7 @@ impl VoicePipeline {
                                 kind: VoiceEventKind::Wake { score: event.score },
                             });
                             self.ring.clear();
-                            self.wake_guard_ms = 600;
+                            self.wake_guard_ms = 400;
                             self.transition(AssistantState::Listening, at_ms, &mut report)?;
                             self.listening = Some(ListeningState::new(&self.vad_model)?);
                         }
@@ -891,7 +921,7 @@ impl VoicePipeline {
                     let Some(mut listening) = self.listening.take() else {
                         continue;
                     };
-                    let tail = self.ring_tail(4_800);
+                    let tail = self.ring_tail(9_600);
                     let outcome = {
                         let VoicePipeline {
                             config,
@@ -918,7 +948,7 @@ impl VoicePipeline {
                     let vad_result = self.barge_vad.process(&clean);
                     if vad_result.speech {
                         if vad_result.started {
-                            self.barge_buffer = self.ring_tail(16_000);
+                            self.barge_buffer = self.ring_tail(2_400);
                             self.barge_speech_ms = 60;
                             self.barge_next_check_ms = 250;
                         } else {
@@ -930,12 +960,15 @@ impl VoicePipeline {
                             let drop = self.barge_buffer.len() - BARGE_WINDOW_SAMPLES;
                             self.barge_buffer.drain(..drop);
                         }
-                        if self.barge_speech_ms >= self.barge_next_check_ms {
+                        if self.barge_speech_ms > self.barge_next_check_ms {
                             self.barge_next_check_ms = self.barge_speech_ms + 300;
-                            let audio = AudioBuffer::new_16k(self.barge_buffer.clone());
+                            let start = self.barge_buffer.len().saturating_sub(16_000);
+                            let audio = AudioBuffer::new_16k(self.barge_buffer[start..].to_vec());
+                            let checked = self.speaker.check(&trim_silence(audio.clone()));
                             let owner = matches!(
-                                self.speaker.check(&trim_silence(audio.clone())),
-                                Ok(verification) if verification.is_owner()
+                                checked,
+                                Ok(SpeakerVerification::VerifiedOwner { similarity })
+                                    if similarity >= 0.726
                             );
                             if owner {
                                 self.output.stop()?;

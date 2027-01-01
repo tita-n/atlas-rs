@@ -342,8 +342,14 @@ def main() -> int:
 
     wake_wav = out_dir / "sim" / "live_wake.wav"
     command_wav = out_dir / "sim" / "live_command.wav"
+    stop_wav = out_dir / "sim" / "live_stop.wav"
     synth(tts, "Hey Atlas.", wake_wav)
-    synth(tts, "What time is it?", command_wav)
+    synth(
+        tts,
+        "What time is it? Please tell me a long story about the morning, the kitchen, the weather, and the road ahead.",
+        command_wav,
+    )
+    synth(tts, "Atlas, stop.", stop_wav)
     monitor_wav = out_dir / "daemon-monitor.wav"
     monitor = subprocess.Popen(
         [
@@ -375,7 +381,7 @@ def main() -> int:
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
             events = artifact_events(since)
-            if has_kind(events, "wake") or has_kind(events, "wake_rejected") or has_kind(events, "speaker_rejected"):
+            if has_kind(events, "wake") or has_kind(events, "wake_rejected"):
                 break
             time.sleep(0.25)
         if not has_kind(events, "wake"):
@@ -390,7 +396,24 @@ def main() -> int:
             if has_kind(events, "transcript") and has_kind(events, "sentence_spoken"):
                 break
             time.sleep(0.25)
-        time.sleep(2.5)
+        if not has_kind(events, "sentence_spoken"):
+            raise RuntimeError(f"reply did not start speaking; events={events}")
+        time.sleep(0.6)
+        log("reply is speaking; playing the stop phrase through the real speaker")
+        stop_play = play_wav(stop_wav)
+        stop_play.wait(timeout=20)
+        stop_play_end = time.monotonic()
+        stop_deadline = stop_play_end + 4.0
+        stop_latency = None
+        while time.monotonic() < stop_deadline:
+            events = artifact_events(since)
+            if has_kind(events, "stop"):
+                stop_latency = time.monotonic() - stop_play_end
+                break
+            time.sleep(0.05)
+        result["stop_latency_seconds_after_phrase_end"] = stop_latency
+        log(f"stop latency after phrase end: {stop_latency}")
+        time.sleep(0.8)
     finally:
         if monitor.poll() is None:
             monitor.send_signal(signal.SIGINT)
@@ -421,6 +444,7 @@ def main() -> int:
         raise RuntimeError(
             f"speaker monitor transcript did not contain the reply: {monitor_transcript!r}"
         )
+    stop_latency = result.get("stop_latency_seconds_after_phrase_end")
     result["checks"] = {
         "onboarding_ok": bool(onboarding.get("ok")),
         "mic_test_passed": bool(onboarding.get("microphone", {}).get("passed")),
@@ -431,6 +455,8 @@ def main() -> int:
         "transcript_contains_time": "time" in transcript.lower(),
         "reply_spoken_by_daemon": bool(spoken),
         "reply_heard_on_speaker_monitor": True,
+        "stop_observed": has_kind(events, "stop"),
+        "stop_latency_under_half_second": stop_latency is not None and stop_latency < 0.5,
     }
     result["passed"] = all(result["checks"].values())
     proof_path = out_dir / "live-proof.json"

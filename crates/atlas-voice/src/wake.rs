@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioBuffer;
 use crate::features::{normalize_frame, FeatureConfig, LogMel, LogMelStream};
+use crate::models::VoiceModelPaths;
+use crate::oww::{OwwBackbone, OwwClassifier, OwwRuntime};
 use crate::VoiceError;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -48,6 +50,10 @@ pub struct WakeModel {
     /// are used instead of the dense MLP fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conv: Option<ConvWeights>,
+    /// Optional openWakeWord-style embedding classifier. When present it
+    /// replaces both the dense MLP and the temporal CNN.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oww: Option<OwwClassifier>,
 }
 
 impl WakeModel {
@@ -83,6 +89,10 @@ impl WakeModel {
             return Err(VoiceError::InvalidWakeModel(
                 "threshold must be between 0 and 1".to_owned(),
             ));
+        }
+        if let Some(oww) = &self.oww {
+            oww.validate()?;
+            return Ok(());
         }
         if !(2..=256).contains(&self.context_frames) {
             return Err(VoiceError::InvalidWakeModel(
@@ -266,6 +276,7 @@ pub struct WakeDetector {
     cooldown_ms: u64,
     cooldown_until_ms: u64,
     last_score: f32,
+    oww: Option<OwwRuntime>,
 }
 
 impl WakeDetector {
@@ -284,16 +295,24 @@ impl WakeDetector {
         for _ in 0..context_frames {
             context.push_back(zero_frame.clone());
         }
+        let oww = match model.oww.as_ref() {
+            Some(classifier) => {
+                let backbone = OwwBackbone::from_models(&VoiceModelPaths::resolve())?;
+                Some(OwwRuntime::new(backbone, classifier.history))
+            }
+            None => None,
+        };
         Ok(Self {
             model,
             threshold,
             stream: LogMelStream::new(front),
             context,
             hits: 0,
-            required_hits: 2,
-            cooldown_ms: 1_200,
+            required_hits: 3,
+            cooldown_ms: 1_600,
             cooldown_until_ms: 0,
             last_score: 0.0,
+            oww,
         })
     }
 
@@ -320,6 +339,24 @@ impl WakeDetector {
 
     /// Process a 16 kHz block and return at most one wake event for the block.
     pub fn push(&mut self, samples: &[f32], block_start_ms: u64) -> Vec<WakeEvent> {
+        if let Some(oww) = self.oww.as_mut() {
+            let classifier = self
+                .model
+                .oww
+                .as_ref()
+                .expect("OWW runtime requires an OWW classifier");
+            let events = oww.push(
+                samples,
+                block_start_ms,
+                &self.model.phrase,
+                classifier,
+                self.threshold,
+                self.required_hits,
+                self.cooldown_ms,
+            );
+            self.last_score = oww.last_score();
+            return events;
+        }
         let frames = self.stream.push(samples);
         let block_end_ms = block_start_ms + (samples.len() as u64 * 1000) / 16_000;
         let mut events = Vec::new();
@@ -357,6 +394,9 @@ impl WakeDetector {
     }
 
     pub fn reset(&mut self) {
+        if let Some(oww) = self.oww.as_mut() {
+            oww.reset();
+        }
         self.context.clear();
         let zero_frame = vec![0.0_f32; self.model.feature.mel_bins];
         for _ in 0..self.model.context_frames {
@@ -1082,6 +1122,7 @@ pub fn train_wake_model_with_config(
         w2: Vec::new(),
         b2: 0.0,
         conv: Some(weights),
+        oww: None,
     };
     model.validate()?;
     let mut correct = 0_usize;

@@ -7,6 +7,7 @@ pub mod frontend;
 mod models;
 mod narration;
 mod onboarding;
+mod oww;
 mod pipeline;
 mod speaker;
 mod stt;
@@ -25,6 +26,9 @@ pub use models::VoiceModelPaths;
 pub use narration::{NarrationFilter, SentenceStreamer};
 pub use onboarding::{
     onboard, test_microphone, MicrophoneTestResult, OnboardingResult, SudoPasswordSink,
+};
+pub use oww::{
+    OwwBackbone, OwwClassifier, OwwRuntime, DEFAULT_HISTORY as DEFAULT_OWW_HISTORY, EMB_DIM,
 };
 pub use pipeline::{
     AgentChunk, EngineKind, LatencyAccuracy, ScriptedAgent, SessionReport, VoiceAgent, VoiceConfig,

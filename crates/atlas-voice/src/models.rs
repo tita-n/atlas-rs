@@ -116,6 +116,20 @@ impl VoiceModelPaths {
         self.require("Kokoro lexicon", "kokoro-multi-lang-v1_0/lexicon-us-en.txt")
     }
 
+    pub fn oww_melspectrogram(&self) -> Result<PathBuf, VoiceError> {
+        self.require(
+            "openWakeWord melspectrogram",
+            "openwakeword/melspectrogram.onnx",
+        )
+    }
+
+    pub fn oww_embedding(&self) -> Result<PathBuf, VoiceError> {
+        self.require(
+            "openWakeWord embedding",
+            "openwakeword/embedding_model.onnx",
+        )
+    }
+
     pub fn wake_model(&self) -> Result<PathBuf, VoiceError> {
         let installed = self.root.join("hey-atlas.wake.json");
         if installed.is_file() {

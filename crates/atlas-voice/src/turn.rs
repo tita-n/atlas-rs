@@ -54,13 +54,19 @@ const N_MELS: usize = 80;
 const N_BINS: usize = N_FFT / 2 + 1;
 const N_FRAMES: usize = CHUNK_SAMPLES / HOP;
 
-fn ort_environment(runtime: &Path) -> Result<&'static Environment, VoiceError> {
+pub(crate) fn ort_environment(runtime: &Path) -> Result<&'static Environment, VoiceError> {
     static ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
     let runtime = runtime.to_path_buf();
     let value = ENV.get_or_init(|| {
-        ort::init_from(runtime)
-            .map_err(|error| format!("could not load ONNX Runtime: {error}"))?
+        let builder = ort::init_from(runtime)
+            .map_err(|error| format!("could not load ONNX Runtime: {error}"))?;
+        let pool = ort::environment::GlobalThreadPoolOptions::default()
+            .with_intra_threads(1)
+            .and_then(|pool| pool.with_spin_control(false))
+            .map_err(|error| format!("ONNX Runtime thread pool failed: {error}"))?;
+        builder
             .with_name("atlas-voice")
+            .with_global_thread_pool(pool)
             .build()
             .map_err(|error| format!("ONNX Runtime environment failed: {error}"))
     });

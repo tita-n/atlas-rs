@@ -539,10 +539,18 @@ fn pipeline_rejects_non_owner_voice_and_handles_barge_in_and_stop() {
         .run_session(&mut source, &mut agent)
         .expect("impostor session");
     assert!(report.transcripts.is_empty());
+    assert!(
+        agent.prompts().is_empty(),
+        "impostor command must not reach the agent"
+    );
     assert!(report
         .events
         .iter()
         .any(|event| matches!(event.kind, VoiceEventKind::SpeakerRejected)));
+    assert!(!report
+        .events
+        .iter()
+        .any(|event| matches!(event.kind, VoiceEventKind::Transcript { .. })));
 
     let chunks = vec![
         AgentChunk::Text(
